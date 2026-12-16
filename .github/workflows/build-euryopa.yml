@@ -6,6 +6,11 @@ on:
   pull_request:
     branches: [master, PE]
   workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish a release from master or PE after testing
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -55,7 +60,7 @@ jobs:
             $ver = "0.0.0"
           }
           $ref = if ("${{ github.event_name }}" -eq "pull_request") { "${{ github.base_ref }}" } else { "${{ github.ref_name }}" }
-          $branch = if ($ref -eq "PE") { "PE" } else { "master" }
+          $branch = if ($ref -eq "PE" -or $ref -eq "codex/nodes-1411-PE") { "PE" } else { "master" }
           $shortsha = "${{ github.sha }}".Substring(0, 7)
           echo "version=$ver" >> $env:GITHUB_OUTPUT
           echo "tag=v${ver}-${branch}-${shortsha}" >> $env:GITHUB_OUTPUT
@@ -88,12 +93,12 @@ jobs:
           $exe = "bin/win-amd64-d3d9/Release/ariane.exe"
           $hash = (Get-FileHash $exe -Algorithm SHA256).Hash.ToLower()
           "$hash  ariane.exe" | Set-Content "bin/win-amd64-d3d9/Release/ariane.exe.sha256"
-          Copy-Item "docs/testing/detached-panels.md" "bin/win-amd64-d3d9/Release/TESTING.md"
+          Copy-Item "docs/testing/nodes-1411.md" "bin/win-amd64-d3d9/Release/TESTING.md"
 
       - name: Upload euryopa.exe
         uses: actions/upload-artifact@v4
         with:
-          name: ariane-windows-d3d9
+          name: ariane-windows-d3d9-${{ steps.version.outputs.channel }}-${{ steps.version.outputs.version }}
           path: |
             ariane/bin/win-amd64-d3d9/Release/ariane.exe
             ariane/bin/win-amd64-d3d9/Release/ariane.exe.sha256
@@ -102,7 +107,7 @@ jobs:
           retention-days: 14
 
       - name: Create GitHub Release
-        if: github.event_name == 'push'
+        if: github.event_name == 'workflow_dispatch' && inputs.publish && (github.ref == 'refs/heads/master' || github.ref == 'refs/heads/PE')
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.version.outputs.tag }}
@@ -167,7 +172,10 @@ jobs:
         env:
           ARIANE_CHANNEL: ${{ github.event_name == 'pull_request' && github.base_ref || github.ref_name }}
         run: |
-          if [ "$ARIANE_CHANNEL" != PE ]; then ARIANE_CHANNEL=master; fi
+          case "$ARIANE_CHANNEL" in
+            PE|codex/nodes-1411-PE) ARIANE_CHANNEL=PE ;;
+            *) ARIANE_CHANNEL=master ;;
+          esac
           premake5 gmake2 --channel="$ARIANE_CHANNEL"
 
       - name: Build Ariane

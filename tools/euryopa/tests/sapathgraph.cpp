@@ -43,23 +43,123 @@ static void verify(const std::vector<AreaData> &areas) {
 		assert(bytes(out[i]) == data);
 	}
 }
+// Directed pedestrian arcs and self references occur together in exports.
+static void testCompact() {
+	std::vector<AreaData> src(64), out;
+	for(auto &area : src) area.loaded = area.compact = true;
+	PathGraph g;
+	assert(g.read(src.data()));
+	int a = g.add(10,10,0,false,false,0), b = g.add(30,10,0,false,false,0);
+	int c = g.add(50,10,0,false,false,0);
+	assert(g.addPedArc(a,a,{a,-1,0,0,0}));
+	assert(g.addPedArc(a,b,{b,-1,0,0,0}));
+	assert(g.addPedArc(b,c,{c,-1,0,0,0}));
+	assert(g.compile(src.data(),out));
+	verify(out);
+	auto &area = out[36];
+	assert(area.numAddresses == 3);
+	auto data = bytes(area);
+	assert(data.size() == 20+3*28+768+3*7);
+	AreaData parsed = {};
+	assert(parseAreaData(36,data,"","",&parsed,nil,nil,0) && parsed.compact);
+	data.resize(2048);
+	assert(parseAreaData(36,data,"","",&parsed,nil,nil,0) && bytes(parsed) == data);
+	data.resize(20+3*28+768+3*7);
+	data[20+3*28+3*4] = 0;
+	assert(!parseAreaData(36,data,"","",nil,nil,nil,0));
+	data[20+3*28+3*4] = 255;
+	data.pop_back();
+	assert(!parseAreaData(36,data,"","",nil,nil,nil,0));
+	parsed.intersections[1] = 3;
+	data = bytes(parsed);
+	assert(parseAreaData(36,data,"","",&parsed,nil,nil,0) && !parsed.compact && parsed.intersections[1] == 3);
+	PathGraph h;
+	assert(h.read(out.data()));
+	assert(h.move(b,32,10,0) && h.vertices[a].edges[1].distance == 22 && h.vertices[b].edges[0].distance == 18);
+	int mid = h.add(20,10,0,false,false,0);
+	assert(h.split(a,b,mid) && h.vertices[mid].edge(a) < 0 && h.vertices[b].edge(mid) < 0);
+	assert(h.mergePed(mid,b) && h.vertices[a].edge(b) >= 0 && h.vertices[b].edge(a) < 0);
+	assert(h.erase(b) && h.vertices[a].edges.size() == 1 && h.vertices[a].edge(a) == 0);
+	assert(h.erase(a));
+	assert(h.compile(out.data(),src));
+	verify(src);
+	puts("OK: compact, sector padding, crossing flags, directed edit and self-link deletion");
+}
+
+#ifndef _WIN32
+static void testSavePack(const std::vector<AreaData> &src) {
+	editor = EditorState{};
+	selectedNode = nullptr;
+	std::copy(src.begin(),src.end(),gAreas);
+	rememberAreas();
+	PathGraph g;
+	assert(g.read(gAreas));
+	int car = -1, ped = -1;
+	for(int i = 0; i < (int)g.vertices.size(); ++i){
+		auto &v = g.vertices[i];
+		if(car < 0 && v.vehicle && !v.edges.empty() && v.edges.front().to != i) car = i;
+		if(ped < 0 && !v.vehicle && v.edge(i) >= 0) ped = i;
+	}
+	assert(car >= 0);
+	auto &node = g.vertices[car].node;
+	node.setSpeed((node.speed()+1)%4);
+	if(ped >= 0){
+		Node p = g.vertices[ped].node;
+		assert(g.move(ped,p.x(),p.y(),p.z()+0.25f));
+	}
+	assert(commit(g,car));
+	History(false);
+	for(int i = 0; i < 64; ++i) assert(bytes(src[i]) == bytes(gAreas[i]));
+	History(true);
+	char dir[] = "/tmp/ariane-compat-XXXXXX";
+	assert(mkdtemp(dir));
+	exportRoot = dir;
+	gSaveDestination = SAVE_DESTINATION_MODLOADER;
+	int saved = 0;
+	assert(SaveDirtyAreas(&saved) && saved > 0);
+	auto reloaded = src;
+	int count = 0;
+	for(int i = 0; i < 64; ++i){
+		auto name = exportRoot+"/"+std::to_string(i)+".dat";
+		std::ifstream in(name,std::ios::binary);
+		if(!in.good()){ assert(bytes(src[i]) == bytes(gAreas[i])); continue; }
+		++count;
+		std::vector<uint8> data((std::istreambuf_iterator<char>(in)),{});
+		assert(data != bytes(src[i]));
+		assert(parseAreaData(i,data,"","",&reloaded[i],nil,nil,0));
+		assert(bytes(reloaded[i]) == bytes(gAreas[i]));
+		in.close();
+		assert(remove(name.c_str()) == 0);
+	}
+	assert(count == saved && rmdir(dir) == 0);
+	verify(reloaded);
+	printf("OK: edit, undo, redo, disk save, reload (%d areas written)\n",count);
+}
+#endif
+
 int main(int argc,char **argv) {
 	testSession();
+	testCompact();
 	std::vector<AreaData> src(64), out;
 	for(int i = 0; i < 64; ++i){
 		src[i].loaded = true;
 		if(argc > 1){
 			std::ifstream f(std::string(argv[1])+"/NODES"+std::to_string(i)+".DAT",std::ios::binary);
+			if(!f) f.open(std::string(argv[1])+"/Nodes"+std::to_string(i)+".dat",std::ios::binary);
 			assert(f.good());
 			std::vector<uint8> data((std::istreambuf_iterator<char>(f)),{});
 			assert(parseAreaData(i,data,"","",&src[i],nullptr,nullptr,0));
 			assert(bytes(src[i]) == data);
+			if(src[i].sectorPadded || !src[i].numAddresses) continue;
 			data.pop_back();
 			assert(!parseAreaData(i,data,"","",nullptr,nullptr,nullptr,0));
 		}
 	}
 	verify(src);
 	if(argc > 1){
+#ifndef _WIN32
+		testSavePack(src);
+#endif
 		PathGraph streets;
 		assert(streets.read(src.data()));
 		int first = 0;

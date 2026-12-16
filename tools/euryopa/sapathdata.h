@@ -110,6 +110,9 @@ struct Node {
 
 struct AreaData {
 	bool loaded;
+	// Compact exporters omit the spare lengths and the intersection table.
+	bool compact;
+	bool sectorPadded;
 	bool dirty;
 	char logicalPath[256];
 	char sourcePath[1024];
@@ -231,19 +234,45 @@ parseAreaData(int areaId, const std::vector<uint8> &fileData, const char *source
 		return false;
 	}
 
-	if(area.numAddresses > 0){
+	// Accept only the exact compact footprint (possibly rounded up to an
+	// IMG sector with zero padding) with all 192 spare addresses marked free.
+	// Never zero-fill a partially present table in an ordinary vanilla file.
+	size_t compactEnd = offset + sizeof(NodeAddress)*NUM_DYNAMIC_LINK_SLOTS +
+	                    size_t(area.numAddresses)*(sizeof(NodeAddress)+sizeof(CarPathLinkAddress)+1);
+	size_t sectorEnd = (compactEnd+2047)/2048*2048;
+	bool padded = fileData.size() == sectorEnd && sectorEnd > compactEnd;
+	if((fileData.size() == compactEnd || padded) &&
+	   fileData.size() != requiredBytes){
+		bool valid = true;
+		for(size_t j = offset + sizeof(NodeAddress)*area.numAddresses;
+		    j < offset + sizeof(NodeAddress)*(area.numAddresses+NUM_DYNAMIC_LINK_SLOTS); j += 4){
+			if(fileBytes[j] != 255 || fileBytes[j+1] != 255 || fileBytes[j+2] || fileBytes[j+3]){
+				valid = false;
+				break;
+			}
+		}
+		for(size_t j = compactEnd; valid && j < fileData.size(); ++j) valid = fileBytes[j] == 0;
+		area.compact = valid;
+		area.sectorPadded = valid && padded;
+		if(valid){
+			numLinkSlots = area.numAddresses + NUM_DYNAMIC_LINK_SLOTS;
+			if(outRequiredBytes) *outRequiredBytes = compactEnd;
+		}
+	}
+
+	if(area.numAddresses > 0 || area.compact){
 		area.nodeLinks.resize(numLinkSlots);
 		area.linkLengths.resize(numLinkSlots);
 		area.intersections.resize(numLinkSlots);
 		area.naviLinks.resize(area.numAddresses);
 		if(!readExact(fileBytes, fileData.size(), &offset,
 		              &area.nodeLinks[0], sizeof(NodeAddress)*numLinkSlots) ||
+		   (area.numAddresses && !readExact(fileBytes, fileData.size(), &offset,
+		              area.naviLinks.data(), sizeof(CarPathLinkAddress)*area.naviLinks.size())) ||
 		   !readExact(fileBytes, fileData.size(), &offset,
-		              &area.naviLinks[0], sizeof(CarPathLinkAddress)*area.naviLinks.size()) ||
-		   !readExact(fileBytes, fileData.size(), &offset,
-		              &area.linkLengths[0], sizeof(uint8)*numLinkSlots) ||
-		   !readExact(fileBytes, fileData.size(), &offset,
-		              &area.intersections[0], sizeof(uint8)*numLinkSlots)){
+		              area.linkLengths.data(), area.compact ? area.numAddresses : numLinkSlots) ||
+		   (!area.compact && !readExact(fileBytes, fileData.size(), &offset,
+		              area.intersections.data(), sizeof(uint8)*numLinkSlots))){
 			if(outReason && outReasonSize > 0)
 				snprintf(outReason, outReasonSize, "short_links");
 			return false;
@@ -271,8 +300,16 @@ buildAreaFileData(const AreaData &area, std::vector<uint8> &out)
 	appendBytes(out, area.naviNodes);
 	appendBytes(out, area.nodeLinks);
 	appendBytes(out, area.naviLinks);
-	appendBytes(out, area.linkLengths);
-	appendBytes(out, area.intersections);
+	// Promote a compact area when an edit needs crossing / traffic flags.
+	bool compact = area.compact;
+	for(auto flag : area.intersections) if(flag) compact = false;
+	if(compact){
+		out.insert(out.end(),area.linkLengths.begin(),area.linkLengths.begin()+area.numAddresses);
+		if(area.sectorPadded) out.resize((out.size()+2047)/2048*2048,0);
+	}else{
+		appendBytes(out, area.linkLengths);
+		appendBytes(out, area.intersections);
+	}
 }
 
 static int

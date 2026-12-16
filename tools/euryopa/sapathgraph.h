@@ -88,7 +88,7 @@ struct PathGraph {
 		for(int i = 0; i < start[64]; ++i)
 			for(auto &e : vertices[i].edges){
 				auto &b = vertices[e.to];
-				if(b.vehicle != vertices[i].vehicle || b.edge(i) < 0)
+				if(b.vehicle != vertices[i].vehicle || (b.vehicle && b.edge(i) < 0))
 					return fail("Missing return link or mixed vehicle and pedestrian networks.",i);
 			}
 		return true;
@@ -139,7 +139,7 @@ struct PathGraph {
 	}
 	bool connect(int a, int b, int forward, int backward, uint8 flags = 0,
 	             const DiskCarPathLink *style = nullptr, bool towardB = true) {
-		if(a == b || vertices[a].edge(b) >= 0) return fail("Choose two different, unconnected nodes.",a);
+		if(a == b || vertices[a].edge(b) >= 0 || vertices[b].edge(a) >= 0) return fail("Choose two different, unconnected nodes.",a);
 		if(!compatible(a,b)) return fail("Choose nodes on the same network.",a);
 		auto &p = vertices[a], &q = vertices[b];
 		size_t maxLinks = p.vehicle ? 15 : 11;
@@ -160,7 +160,51 @@ struct PathGraph {
 		p.regroup = q.regroup = true;
 		return true;
 	}
+	// Imported pedestrian arcs can be directed. Preserve their order, flags
+	// and opaque lane values. Never infer a reverse arc from a self reference.
+	bool addPedArc(int from, int to, Arc arc) {
+		auto &v = vertices[from];
+		if(v.edges.size() >= 11) return fail("Pedestrian link limit reached.",from);
+		arc.to = to;
+		if(from != to && !geometry(from,to,arc.distance,-1)) return false;
+		v.edges.push_back(arc);
+		v.regroup = vertices[to].regroup = true;
+		return true;
+	}
+	bool mergePed(int from, int to) {
+		if(from == to || vertices[from].vehicle || !compatible(from,to))
+			return fail("Choose two different pedestrian nodes.");
+		auto &src = vertices[from], &dst = vertices[to];
+		for(auto arc : src.edges){
+			if(arc.to == from || arc.to == to) continue;
+			if(dst.edge(arc.to) >= 0) return fail("Disconnect the duplicate branch first.");
+			if(!addPedArc(to,arc.to,arc)) return false;
+		}
+		for(int k = 0; k < (int)vertices.size(); ++k){
+			auto &u = vertices[k];
+			if(k == from || k == to || u.vehicle) continue;
+			for(auto &arc : u.edges){
+				if(arc.to != from) continue;
+				if(u.edge(to) >= 0) return fail("Disconnect the duplicate branch first.");
+				arc.to = to;
+				if(!geometry(k,to,arc.distance,-1)) return false;
+				u.regroup = true;
+			}
+		}
+		dst.regroup = true;
+		return erase(from);
+	}
 	bool disconnect(int a, int b) {
+		if(!vertices[a].vehicle){
+			auto &x = vertices[a], &y = vertices[b];
+			int i = x.edge(b), j = y.edge(a);
+			if(i < 0 && j < 0) return fail("No connection between these nodes.",a);
+			if(i >= 0) x.edges.erase(x.edges.begin()+i);
+			if(a != b && j >= 0) y.edges.erase(y.edges.begin()+j);
+			x.regroup = y.regroup = true;
+			return true;
+		}
+		if(a == b) return fail("Cannot disconnect a vehicle loop.",a);
 		for(int from : {a,b}){
 			auto &v = vertices[from];
 			int to = from == a ? b : a;
@@ -178,13 +222,30 @@ struct PathGraph {
 		auto &v = vertices[a];
 		while(!v.edges.empty())
 			if(!disconnect(a,v.edges.back().to)) return false;
+		if(!v.vehicle){
+			for(auto &w : vertices){
+				auto it = std::remove_if(w.edges.begin(),w.edges.end(),[a](const Arc &e){ return e.to == a; });
+				if(it != w.edges.end()){
+					w.edges.erase(it,w.edges.end());
+					w.regroup = true;
+				}
+			}
+		}
 		v.removed = true;
 		return true;
 	}
 	bool split(int a, int b, int mid) {
 		int idx = vertices[a].edge(b);
 		if(idx < 0) return fail("Select an existing connection.");
+		if(a == b) return fail("Cannot split a self-link.",a);
 		Arc old = vertices[a].edges[idx];
+		if(old.nav < 0){
+			if(vertices[mid].vehicle) return fail("Select a pedestrian node.",mid);
+			int rev = vertices[b].edge(a);
+			Arc back = rev >= 0 ? vertices[b].edges[rev] : Arc{};
+			if(!disconnect(a,b) || !addPedArc(a,mid,old) || !addPedArc(mid,b,old)) return false;
+			return rev < 0 || (addPedArc(b,mid,back) && addPedArc(mid,a,back));
+		}
 		DiskCarPathLink style = {};
 		bool toward = true;
 		if(old.nav >= 0){
@@ -208,9 +269,22 @@ struct PathGraph {
 	}
 	bool refresh(int a) {
 		auto &v = vertices[a];
+		if(!v.vehicle){
+			for(auto &e : v.edges)
+				if(e.to != a && !geometry(a,e.to,e.distance,-1)) return false;
+			for(int k = 0; k < (int)vertices.size(); ++k){
+				if(k == a || vertices[k].vehicle) continue;
+				for(auto &e : vertices[k].edges)
+					if(e.to == a && !geometry(k,a,e.distance,-1)) return false;
+			}
+			return true;
+		}
 		for(auto &e : v.edges){
+			if(e.to == a) continue;
 			auto &w = vertices[e.to];
-			auto &back = w.edges[w.edge(a)];
+			int reverse = w.edge(a);
+			if(reverse < 0) return fail("Missing return link.",a);
+			auto &back = w.edges[reverse];
 			if(e.nav >= 0 && (back.nav != e.nav || navs[e.nav].refs != 2))
 				return fail("Shared or asymmetric lane waypoint. Disconnect before moving.",a);
 			if(!geometry(a,e.to,e.distance,e.nav)) return false;
@@ -260,6 +334,11 @@ struct PathGraph {
 	// Preserve vanilla group numbers on untouched components. After a cut,
 	// the largest remaining piece retains the previous number.
 	void groups() {
+		// Navigation groups follow weak connectivity, routing follows outgoing arcs.
+		std::vector<std::vector<int>> incoming(vertices.size());
+		for(int i = 0; i < (int)vertices.size(); ++i)
+			if(!vertices[i].vehicle)
+				for(auto &e : vertices[i].edges) incoming[e.to].push_back(i);
 		std::vector<bool> seen(vertices.size());
 		std::vector<std::vector<int>> pieces;
 		bool used[256] = {};
@@ -271,6 +350,11 @@ struct PathGraph {
 			for(size_t k = 0; k < part.size(); ++k){
 				auto &v = vertices[part[k]];
 				edit |= v.regroup;
+				for(int prev : incoming[part[k]])
+					if(!seen[prev]){
+						seen[prev] = true;
+						part.push_back(prev);
+					}
 				for(auto &e : v.edges)
 					if(!seen[e.to]){
 						seen[e.to] = true;
@@ -364,6 +448,8 @@ struct PathGraph {
 			auto &a = out[i];
 			auto &old = src[i];
 			a.loaded = true;
+			a.compact = old.compact;
+			a.sectorPadded = old.sectorPadded;
 			memcpy(a.logicalPath,old.logicalPath,sizeof(a.logicalPath));
 			memcpy(a.sourcePath,old.sourcePath,sizeof(a.sourcePath));
 			a.numNodes = (uint32)order[i].size();
@@ -386,7 +472,7 @@ struct PathGraph {
 				}
 			}
 			a.numAddresses = (uint32)a.nodeLinks.size();
-			if(a.numAddresses){
+			if(a.numAddresses || a.compact){
 				// The game streams three spare tables, but no spare lane IDs.
 				for(int j = 0; j < NUM_DYNAMIC_LINK_SLOTS; ++j){
 					size_t s = old.numAddresses+j;
