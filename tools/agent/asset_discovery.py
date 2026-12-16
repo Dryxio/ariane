@@ -6,6 +6,7 @@ from collections import defaultdict
 from datetime import datetime, timezone
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import uuid
@@ -17,7 +18,8 @@ else:
 	from asset_index import AssetIndex, ROLE_KEYWORDS, STYLE_KEYWORDS
 
 
-DEFAULT_SESSION_DIR = Path.home() / ".cache" / "ariane-agent" / "discoveries"
+DEFAULT_SESSION_DIR = Path(os.environ.get("ARIANE_DISCOVERY_DIR") or
+                           Path.home() / ".cache" / "ariane-agent" / "discoveries").expanduser()
 
 CONCEPT_ALIASES = {
 	"seating": ("seating", "seat", "bench", "chair", "stool", "picnic table", "outdoor furniture", "rest area", "resting", "traveller"),

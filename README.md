@@ -55,11 +55,16 @@ Get the optional integration ZIP, development updates and support in the [Ariane
 
 ## Agent CLI and MCP (alpha)
 
-The repository includes an installable Python CLI and MCP stdio server for local
+For a prebuilt editor and matching wheel, download the
+[agent alpha bundle](https://github.com/Dryxio/ariane/releases/tag/v1.40.9-agent-alpha.1)
+and follow the [bundle setup](tools/release/AGENT_README.md). You need Python
+3.10+ and your own GTA installation. Creative recipes target San Andreas.
+
+This branch includes an installable Python CLI and MCP stdio server for local
 agent control: scratch sessions, asset discovery, placement, validation and
 viewport captures. Install with `python -m pip install '.[mcp]'` from this clone.
 The editor must be built with the matching agent bridge; older releases may not
-include it. Your own GTA installation is required, and a basic offline catalogue
+include it. A basic offline catalogue
 can be generated directly from its IDE files without a separate gtastuff checkout.
 See [agent setup and smoke test](tools/agent/README.md) for installation, engine
 connection, Windows configuration and the explicit commit/save workflow.

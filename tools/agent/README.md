@@ -19,6 +19,10 @@ integrations that do not want to own the Python service process.
 
 ## One-time setup
 
+For the prebuilt [alpha bundle](https://github.com/Dryxio/ariane/releases/tag/v1.40.9-agent-alpha.1),
+follow the [bundle instructions](../release/AGENT_README.md). The steps below
+assume a checkout of the agent branch.
+
 Requires Python 3.10 or newer and your own supported GTA game installation.
 No GTA models, textures or other game assets are included. The creative recipes
 and reviewed annotations currently target San Andreas.
@@ -48,6 +52,19 @@ All IDE files under `data` are scanned, so `--defined-only` checks which entries
 are actually defined in the running editor. Rebuild when changing games or mods;
 use a separate `--db` for each installation because model IDs overlap.
 
+Check the catalogue before launching the editor. A successful search returns a
+JSON object with an `assets` list. The list can be empty for a particular query.
+
+```sh
+.venv-agent/bin/arianectl assets search bench --limit 5
+```
+
+On Windows use `.venv-agent\Scripts\arianectl.exe` in place of the Unix executable.
+If you indexed with a custom database, pass `--db "/path/to/assets.sqlite3"`
+before `assets` on each command. Add `--defined-only` once Ariane is running to
+check candidate IDs against the editor. Both modes omit distant level-of-detail
+models by default. Use `--include-lod` to include them.
+
 An optional existing gtastuff checkout supplies richer geometry, collision,
 IPL and thumbnail metadata:
 
@@ -65,6 +82,11 @@ There is deliberately no Ollama, embedding daemon, or local model dependency.
 Codex observes the scene, turns the request into explicit roles/styles/negative
 guidance, and visually judges labeled GTA thumbnails. SQLite handles exhaustive
 catalogue navigation and auditable coverage.
+
+To share discovery sessions between the CLI and MCP, use the same database
+and set `ARIANE_DISCOVERY_DIR` to the same absolute directory in both processes.
+The default is `~/.cache/ariane-agent/discoveries`. The CLI's global
+`--discovery-dir` overrides this setting.
 
 ## Codex-first asset discovery
 
@@ -125,8 +147,6 @@ $PY $CLI ping
 $PY $CLI assets search "western saloon" --defined-only --limit 12
 $PY $CLI assets inspect 11490 --ensure-renderable
 $PY $CLI assets preview 11490 --output agent-output/11490-orientation.png
-$PY $CLI assets contact-sheet 3249 11490 11501 11502 11503 \
-  --output agent-output/western-shortlist.png
 
 $PY $CLI scene 'ariane\agent_scratch.ipl' "$PWD/agent-output/agent-scratch.ipl"
 $PY $CLI session begin first-proposal
@@ -285,6 +305,12 @@ Point an MCP host at the stdio server:
   }
 }
 ```
+
+Omit `ARIANE_ASSET_DB` if you built the default catalogue. To check the stdio
+connection before launching Ariane, call `search_assets` with
+`{"query":"bench","defined_only":false,"limit":5}`. Set `include_lod` to
+`true` for distant models. Once the editor is running, call `ariane_status`
+and retry the search with `defined_only` set to its MCP default of `true`.
 
 The exposed tools cover runtime-filtered asset search, local canonical previews,
 simple or exhaustive discovery, scene inspection, scratch sessions, resolved

@@ -9,6 +9,7 @@ from typing import Literal
 
 from mcp.server import MCPServer
 from mcp.server.mcpserver import Image
+from mcp.server.mcpserver.exceptions import ToolError
 from PIL import Image as PILImage
 from pydantic import BaseModel
 
@@ -25,15 +26,15 @@ if __package__:
 else:
 	from asset_discovery import DEFAULT_SESSION_DIR
 if __package__:
-	from .service import ArianeService, ScenePatchError, DEFAULT_STATE_DIR
+	from .service import ArianeService, IncompleteCircleError, ScenePatchError, DEFAULT_STATE_DIR
 else:
-	from service import ArianeService, ScenePatchError, DEFAULT_STATE_DIR
+	from service import ArianeService, IncompleteCircleError, ScenePatchError, DEFAULT_STATE_DIR
 
 
 service = ArianeService(
 	Path(os.environ.get("ARIANE_ENGINE_SOCKET", DEFAULT_ENGINE_SOCKET)),
-	Path(os.environ.get("ARIANE_ASSET_DB", DEFAULT_DATABASE)),
-	discovery_dir=Path(os.environ.get("ARIANE_DISCOVERY_DIR", DEFAULT_SESSION_DIR)),
+	DEFAULT_DATABASE,
+	discovery_dir=DEFAULT_SESSION_DIR,
 	state_dir=Path(os.environ.get("ARIANE_AGENT_STATE_DIR", DEFAULT_STATE_DIR)),
 )
 mcp = MCPServer(
@@ -127,11 +128,11 @@ def ariane_status() -> dict:
 def search_assets(query: str, category: str | None = None,
 	              max_width: float | None = None, max_depth: float | None = None,
 	              has_collision: bool | None = None, defined_only: bool = True,
-	              limit: int = 20) -> list[dict]:
-	"""Find GTA assets by text and physical constraints before visual review."""
+	              limit: int = 20, include_lod: bool = False) -> list[dict]:
+	"""Search assets. Set defined_only=false for offline use and include_lod=true to include distant models."""
 	return service.search_assets(query, category=category, max_width=max_width,
 	                             max_depth=max_depth, has_collision=has_collision,
-	                             defined_only=defined_only, limit=limit)
+	                             defined_only=defined_only, limit=limit, include_lod=include_lod)
 
 
 @mcp.tool()
@@ -377,10 +378,10 @@ def list_scene_objects(offset: int = 0, limit: int = 64,
 	                   x: float | None = None, y: float | None = None,
 	                   radius: float | None = None) -> dict:
 	"""List one revisioned page of scratch objects, optionally scoped to a circle."""
-	fields: list[object] = [offset, limit]
-	if x is not None and y is not None and radius is not None:
-		fields.extend([x, y, radius])
-	return service.engine("list_page", fields)
+	try:
+		return service.list_scene_page(offset, limit, x, y, radius)
+	except IncompleteCircleError as error:
+		raise ToolError(str(error)) from error
 
 
 @mcp.tool()
@@ -467,7 +468,9 @@ def render_scene_views(output_directory: str, fov: float = 58.0,
 	                   center_z: float | None = None, span: float | None = None) -> list:
 	"""Render four provenance-bound views; an explicit center enables empty-scene survey."""
 	center = None
-	if center_x is not None and center_y is not None:
+	if any(value is not None for value in (center_x, center_y, center_z)):
+		if center_x is None or center_y is None:
+			raise ToolError("an explicit center requires center_x and center_y together")
 		center = [center_x, center_y, center_z if center_z is not None else 0.0]
 	manifest = service.capture_views(Path(output_directory), fov, center=center, span=span)
 	views = []

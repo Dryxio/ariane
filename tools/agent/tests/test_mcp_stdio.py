@@ -1,5 +1,7 @@
 """Exercise the real MCP stdio adapter, not just its Python service."""
 
+import asyncio
+import json
 import os
 from pathlib import Path
 import sys
@@ -18,7 +20,9 @@ from catalogue_fixture import make_catalogue
 class McpStdioTests(unittest.IsolatedAsyncioTestCase):
 	async def test_discovery_tools_are_typed_and_callable(self):
 		with tempfile.TemporaryDirectory() as discovery_dir:
-			database = make_catalogue(Path(discovery_dir))
+			database = make_catalogue(Path(discovery_dir), [
+				{"id": 777, "name": "lod_fixture", "category": "lod"},
+			])
 			environment = dict(os.environ)
 			environment.update({
 				"ARIANE_ASSET_DB": str(database),
@@ -56,6 +60,18 @@ class McpStdioTests(unittest.IsolatedAsyncioTestCase):
                         "propose_composition_variants", "inspect_placement_anchors",
                         "create_mapping_review_rig", "capture_mapping_review_rig", "compare_mapping_review_images",
 					}.issubset(names))
+					lod = await session.call_tool("search_assets", {
+						"query": "", "category": "lod", "defined_only": False, "include_lod": True,
+					})
+					self.assertFalse(lod.is_error)
+					self.assertIn("lod_fixture", str(lod.content))
+					for tool, params, message in (
+						("list_scene_objects", {"radius": 4}, "x, y and radius"),
+						("render_scene_views", {"output_directory": discovery_dir, "center_z": 5}, "center_x and center_y"),
+					):
+						error = await session.call_tool(tool, params)
+						self.assertTrue(error.is_error)
+						self.assertIn(message, str(error.content))
 					recipes = await session.call_tool("list_composition_recipes", {})
 					self.assertFalse(recipes.is_error)
 					result = await session.call_tool("start_asset_discovery", {
@@ -66,6 +82,14 @@ class McpStdioTests(unittest.IsolatedAsyncioTestCase):
 						"pool_limit": 100,
 					})
 					self.assertFalse(result.is_error)
+					session_file, = Path(discovery_dir).glob("discovery-*.json")
+					cli = await asyncio.create_subprocess_exec(
+						sys.executable, str(AGENT_DIR / "arianectl.py"), "discovery", "coverage",
+						session_file.stem, env=environment, stdout=asyncio.subprocess.PIPE,
+					)
+					output, _ = await cli.communicate()
+					self.assertEqual(cli.returncode, 0, output)
+					self.assertEqual(json.loads(output)["session_id"], session_file.stem)
 
 
 if __name__ == "__main__":

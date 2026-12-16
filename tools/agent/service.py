@@ -102,6 +102,10 @@ class ScenePatchError(ArianeError):
 		super().__init__(str(payload.get("error", "scene patch failed")), payload)
 
 
+class IncompleteCircleError(ValueError):
+	"""The caller supplied only part of a circle filter."""
+
+
 class ArianeService:
 	def __init__(self, engine_socket: Path = DEFAULT_ENGINE_SOCKET,
 	             database: Path = DEFAULT_DATABASE, timeout: float = 30.0,
@@ -250,18 +254,27 @@ class ArianeService:
 				raise ValueError("cannot clear a scene containing locked elements")
 		return self.client.command(command, *fields)
 
+	def list_scene_page(self, offset: int, limit: int, x: float | None = None,
+	                    y: float | None = None, radius: float | None = None) -> dict:
+		if x is None and y is None and radius is None:
+			return self.engine("list_page", [offset, limit])
+		if x is None or y is None or radius is None:
+			raise IncompleteCircleError("a circle filter requires x, y and radius together")
+		return self.engine("list_page", [offset, limit, x, y, radius])
+
 	def search_assets(self, query: str, *, category: str | None = None,
 	                  max_width: float | None = None, max_depth: float | None = None,
 	                  has_collision: bool | None = None, defined_only: bool = False,
+	                  include_lod: bool = False,
 	                  limit: int = 30) -> list[dict]:
 		candidate_limit = min(3000, max(limit, limit * 8 if defined_only else limit))
 		candidates = self.assets.search(query, category=category, max_width=max_width,
 		                                max_depth=max_depth, has_collision=has_collision,
-		                                limit=candidate_limit)
+		                                exclude_lod=not include_lod, limit=candidate_limit)
 		learned = []
 		for annotation in self.profiles.search(query, min(limit, 50)):
 			asset = self.assets.inspect(annotation["asset_id"])
-			if not asset: continue
+			if not asset or (not include_lod and asset.get("category") == "lod"): continue
 			if category is not None and asset.get("category") != category: continue
 			if max_width is not None and float(asset.get("width") or math.inf) > max_width: continue
 			if max_depth is not None and float(asset.get("depth") or math.inf) > max_depth: continue
@@ -1217,10 +1230,7 @@ class ArianeService:
 		offset = 0
 		revision: int | None = None
 		while True:
-			fields: list[object] = [offset, 256]
-			if x is not None and y is not None and radius is not None:
-				fields.extend([x, y, radius])
-			page = self.engine("list_page", fields)
+			page = self.list_scene_page(offset, 256, x, y, radius)
 			if revision is None:
 				revision = page["scene_revision"]
 			elif page["scene_revision"] != revision:

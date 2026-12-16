@@ -145,11 +145,6 @@ def engine_command(client: ArianeClient, args: argparse.Namespace) -> dict:
 	if command == "suppress-world-models":
 		return client.command("suppress_world_models", args.x, args.y, args.radius, *args.model_ids)
 	if command == "bounds": return client.command("scene_bounds")
-	if command == "list-page":
-		fields = [args.offset, args.limit]
-		if args.x is not None and args.y is not None and args.radius is not None:
-			fields.extend([args.x, args.y, args.radius])
-		return client.command("list_page", *fields)
 	if command == "inspect-zone":
 		return client.command("inspect_zone_page", args.x, args.y, args.radius, args.offset, args.limit)
 	if command == "validate-zone":
@@ -174,6 +169,21 @@ def engine_command(client: ArianeClient, args: argparse.Namespace) -> dict:
 	if command == "capture-views":
 		return client.capture_views(args.directory, args.fov, center=args.center, span=args.span)
 	raise ValueError(f"unsupported command: {command}")
+
+
+def read_patch(path: Path) -> dict:
+	document = json.loads(path.read_text(encoding="utf-8"))
+	if isinstance(document, list):
+		document = {"operations": document}
+	if not isinstance(document, dict) or not isinstance(document.get("operations"), list):
+		raise ValueError("expected a JSON array or an object with an operations array")
+	operations = document["operations"]
+	if not 1 <= len(operations) <= 500:
+		raise ValueError("a scene patch must contain 1-500 operations")
+	for index, operation in enumerate(operations):
+		if not isinstance(operation, dict) or not isinstance(operation.get("action"), str):
+			raise ValueError(f"operations[{index}] must be an object with a string action")
+	return document
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -211,7 +221,8 @@ def main(argv: list[str] | None = None) -> int:
 	search.add_argument("query", nargs="?", default="")
 	search.add_argument("--category"); search.add_argument("--max-width", type=float)
 	search.add_argument("--max-depth", type=float); search.add_argument("--has-collision", action="store_true")
-	search.add_argument("--include-lod", action="store_true"); search.add_argument("--limit", type=int, default=30)
+	search.add_argument("--include-lod", action="store_true", help="also return distant level-of-detail models")
+	search.add_argument("--limit", type=int, default=30)
 	search.add_argument("--defined-only", action="store_true",
 	                    help="only return models known to the running engine")
 	inspect = asset_sub.add_parser("inspect"); inspect.add_argument("asset_id", type=int)
@@ -300,12 +311,19 @@ def main(argv: list[str] | None = None) -> int:
 	sub.add_parser("validate-composition")
 	args = parser.parse_args(argv)
 	try:
-		if args.command in {"call", "survey", "environment"}:
+		if args.command in {"call", "survey", "environment", "list-page"}:
 			service = ArianeService(args.socket, args.db, args.timeout, args.discovery_dir, args.state_dir)
 			if args.command == "call":
-				params = json.loads(args.file.read_text() if args.file else args.params)
+				params = json.loads(args.file.read_text(encoding="utf-8") if args.file else args.params)
 				if not isinstance(params, dict): raise ValueError("parameters must be a JSON object")
-				payload = service.dispatch(args.method, params)
+				try:
+					payload = service.dispatch(args.method, params)
+				except KeyError as error:
+					raise ValueError(f"{args.method}: missing key {error}") from error
+				except TypeError as error:
+					raise ValueError(f"{args.method}: {error}") from error
+			elif args.command == "list-page":
+				payload = service.list_scene_page(args.offset, args.limit, args.x, args.y, args.radius)
 			elif args.command == "survey":
 				payload = service.vibe.observe(args.output_directory, args.radius, args.grid, args.pixel_x, args.pixel_y)
 			else:
@@ -322,7 +340,7 @@ def main(argv: list[str] | None = None) -> int:
 					payload = {"assets": service.search_assets(
 						args.query, category=args.category, max_width=args.max_width,
 						max_depth=args.max_depth, has_collision=True if args.has_collision else None,
-						defined_only=True, limit=args.limit)}
+						defined_only=True, include_lod=args.include_lod, limit=args.limit)}
 				else:
 					payload = {"assets": AssetIndex(args.db).search(
 						args.query, category=args.category, max_width=args.max_width,
@@ -375,13 +393,11 @@ def main(argv: list[str] | None = None) -> int:
 				payload = checkpoint_service.validate_semantic_zones(
 					json.loads(args.zones.read_text(encoding="utf-8")))
 			elif args.command == "patch":
-				document = json.loads(args.file.read_text(encoding="utf-8"))
-				if isinstance(document, list): document = {"operations": document}
+				document = read_patch(args.file)
 				payload = checkpoint_service.apply_scene_patch(document["operations"],
 					patch_id=document.get("patch_id"), expected_revision=document.get("expected_revision"))
 			elif args.command == "resolve-patch":
-				document = json.loads(args.file.read_text(encoding="utf-8"))
-				if isinstance(document, list): document = {"operations": document}
+				document = read_patch(args.file)
 				payload = checkpoint_service.resolve_scene_patch(
 					document["operations"], expected_revision=document.get("expected_revision"))
 			elif args.command == "apply-plan":

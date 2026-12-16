@@ -31,6 +31,13 @@ usage or thumbnails; use live inspection and previews. An optional enriched
 index can be built with `assets index --gtastuff "/path/to/gtastuff"`.
 `ARIANE_ASSET_DB` or global `--db` selects a separate database for each game.
 
+Before launching Ariane, run `arianectl assets search bench --limit 5` using
+the installed executable above. A JSON response with an `assets` list confirms
+that the catalogue can be read. For the equivalent offline MCP check, call
+`search_assets` with `{"query":"bench","defined_only":false,"limit":5}`.
+By default MCP checks each candidate against the running editor. In the CLI,
+add `--defined-only` for that check.
+
 ## Start the editor and check the connection
 
 On macOS/Linux, launch with the GTA directory as the working directory:
