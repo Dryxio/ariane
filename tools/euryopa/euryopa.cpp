@@ -1863,7 +1863,7 @@ updateRectSelectEarly(void)
 	// Start: Shift+LMB just pressed, not blocked
 	if(!gRectSelectActive && !blockInput &&
 	   CPad::IsShiftDown() && CPad::IsMButtonJustDown(1) &&
-	   !gPlaceMode && !gBrushMode && !WaterLevel::gWaterEditMode){
+	   !gPlaceMode && !gBrushMode && !WaterLevel::gWaterEditMode && !SAPaths::Editing()){
 		gRectSelectActive = true;
 		sRectSelectDragging = false;
 		sRectStartX = (float)CPad::newMouseState.x;
@@ -2083,6 +2083,8 @@ handleTool(void)
 		handleBrushTool();
 		return;
 	}
+
+	if(SAPaths::Editing()){ SAPaths::HandleEditor(); return; }
 
 	// select
 	if(CPad::IsMButtonClicked(1)){
@@ -2335,7 +2337,7 @@ dogizmo(void)
 		static bool wasDraggingSaNode = false;
 		static rw::V3d dragStartSaNodePos;
 
-		if(!SAPaths::HasSelectedNode()){
+		if(!SAPaths::CanTranslate() || !SAPaths::HasSelectedNode()){
 			wasDraggingSaNode = false;
 			return;
 		}
@@ -2769,6 +2771,7 @@ Draw(void)
 		SAPaths::RenderCarPaths();
 	if(gRenderSaAreaGrid)
 		SAPaths::RenderAreaGrid();
+	SAPaths::RenderEditor();
 	if(gRenderEffects)
 		Effects::Render();
 	if(WaterLevel::gWaterEditMode)

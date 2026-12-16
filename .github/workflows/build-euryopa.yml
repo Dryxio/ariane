@@ -174,6 +174,16 @@ jobs:
         working-directory: ariane
         run: make --directory build --jobs 2 config=release_linux-amd64-gl3 euryopa
 
+      - name: Test paths, collisions and editor regressions
+        working-directory: ariane
+        run: |
+          c++ -std=c++14 -O2 tools/euryopa/tests/sapathgraph.cpp -o /tmp/test-paths
+          /tmp/test-paths
+          c++ -std=c++14 -DRW_GL3 -DLIBRW_GLFW -I"$LIBRW" -I"$LIBRW/skeleton" -Isrc -I. -Itools/euryopa \
+            tools/euryopa/tests/autocol.cpp tools/euryopa/autocol.cpp -o /tmp/test-autocol
+          /tmp/test-autocol
+          python3 -B -m unittest discover -s tools/euryopa/tests
+
       - name: Smoke test OpenGL startup
         working-directory: ariane/bin/linux-amd64-gl3/Release
         run: |

@@ -1,7 +1,11 @@
 #include "euryopa.h"
 #include "modloader.h"
 #include "sapaths.h"
+#include <queue>
+#include <algorithm>
+#include <memory>
 #include <cctype>
+#include <cerrno>
 #include <cfloat>
 #include <cstdlib>
 #include <cmath>
@@ -21,18 +25,13 @@ bool GetCdImageEntryInfoByLogicalPath(const char *logicalPath, int *outEntryByte
                                       char *outSourcePath, size_t outSourcePathSize);
 bool WriteCdImageEntryByLogicalPath(const char *logicalPath, uint8 *data, int size);
 
+#include "sapathgraph.h"
+
 namespace SAPaths {
 
-static const int NUM_PATH_AREAS = 64;
-static const int NUM_DYNAMIC_LINK_SLOTS = 16*12;
-static const float PATH_POS_SCALE = 1.0f/8.0f;
-static const float PATH_WIDTH_SCALE = 1.0f/16.0f;
-static const float NAVI_POS_SCALE = 1.0f/8.0f;
-static const float NAVI_WIDTH_SCALE = 1.0f/16.0f;
 static const float PATH_DRAW_DIST = 300.0f;
 static const float NODE_DRAW_RADIUS = 0.9f;
 static const float LANE_WIDTH = 5.0f;
-static const float AREA_SIZE = 750.0f;
 static const size_t MAX_LENIENT_IMG_OVERREAD_BYTES = 2048;
 static const float PREVIEW_PI = 3.14159265358979323846f;
 static const float PREVIEW_PED_Z_OFFSET = 1.08f;
@@ -47,129 +46,8 @@ static const int PREVIEW_CAR_GROUP_DEALERS = 28;
 static const int PREVIEW_TRAFFIC_CURVE_SAMPLES = 24;
 static const float PREVIEW_TRAFFIC_SPEED_MULTIPLIER = 3.0f;
 
-struct NodeAddress {
-	uint16 areaId;
-	uint16 nodeId;
-
-	bool isValid(void) const {
-		return areaId != 0xFFFF && nodeId != 0xFFFF;
-	}
-};
-
-struct CarPathLinkAddress {
-	uint16 raw;
-
-	bool isValid(void) const {
-		return raw != 0xFFFF;
-	}
-	uint16 areaId(void) const { return raw >> 10; }
-	uint16 nodeId(void) const { return raw & 0x03FF; }
-};
-
-struct DiskNode {
-	uint32 next;
-	uint32 prev;
-	int16 x, y, z;
-	int16 totalDistFromOrigin;
-	int16 baseLinkId;
-	uint16 areaId;
-	uint16 nodeId;
-	uint8 pathWidth;
-	uint8 floodFill;
-	uint8 flags0;
-	uint8 flags1;
-	uint8 flags2;
-	uint8 flags3;
-};
-
-struct DiskCarPathLink {
-	int16 x, y;
-	uint16 attachedAreaId;
-	uint16 attachedNodeId;
-	int8 dirX, dirY;
-	int8 pathWidth;
-	uint8 laneFlags;
-	uint16 flags;
-};
-
-static_assert(sizeof(NodeAddress) == 4, "NodeAddress size mismatch");
-static_assert(sizeof(CarPathLinkAddress) == 2, "CarPathLinkAddress size mismatch");
-static_assert(sizeof(DiskNode) == 28, "DiskNode size mismatch");
-static_assert(sizeof(DiskCarPathLink) == 14, "DiskCarPathLink size mismatch");
-
 static int getNaviOppositeLanes(const DiskCarPathLink &link);
 static int getNaviSameLanes(const DiskCarPathLink &link);
-
-struct Node {
-	DiskNode raw;
-	uint16 ownerAreaId;
-	uint32 index;
-
-	int numLinks(void) const { return raw.flags0 & 0x0F; }
-	void setNumLinks(int n) { raw.flags0 = (raw.flags0 & 0xF0) | (n & 0x0F); }
-
-	bool onDeadEnd(void) const { return (raw.flags0 & 0x10) != 0; }
-	void setOnDeadEnd(bool b) { raw.flags0 = b ? raw.flags0 | 0x10 : raw.flags0 & ~0x10; }
-
-	bool isSwitchedOff(void) const { return (raw.flags0 & 0x20) != 0; }
-	void setSwitchedOff(bool b) { raw.flags0 = b ? raw.flags0 | 0x20 : raw.flags0 & ~0x20; }
-
-	bool roadBlocks(void) const { return (raw.flags0 & 0x40) != 0; }
-	void setRoadBlocks(bool b) { raw.flags0 = b ? raw.flags0 | 0x40 : raw.flags0 & ~0x40; }
-
-	bool waterNode(void) const { return (raw.flags0 & 0x80) != 0; }
-	void setWaterNode(bool b) { raw.flags0 = b ? raw.flags0 | 0x80 : raw.flags0 & ~0x80; }
-
-	bool switchedOffOriginal(void) const { return (raw.flags1 & 0x01) != 0; }
-	void setSwitchedOffOriginal(bool b) { raw.flags1 = b ? raw.flags1 | 0x01 : raw.flags1 & ~0x01; }
-
-	bool dontWander(void) const { return (raw.flags1 & 0x04) != 0; }
-	void setDontWander(bool b) { raw.flags1 = b ? raw.flags1 | 0x04 : raw.flags1 & ~0x04; }
-
-	bool notHighway(void) const { return (raw.flags1 & 0x10) != 0; }
-	void setNotHighway(bool b) { raw.flags1 = b ? raw.flags1 | 0x10 : raw.flags1 & ~0x10; }
-
-	bool highway(void) const { return (raw.flags1 & 0x20) != 0; }
-	void setHighway(bool b) { raw.flags1 = b ? raw.flags1 | 0x20 : raw.flags1 & ~0x20; }
-
-	int spawnProbability(void) const { return raw.flags2 & 0x0F; }
-	void setSpawnProbability(int n) { raw.flags2 = (raw.flags2 & 0xF0) | (n & 0x0F); }
-
-	int behaviourType(void) const { return (raw.flags2 >> 4) & 0x0F; }
-	void setBehaviourType(int n) { raw.flags2 = (raw.flags2 & 0x0F) | ((n & 0x0F) << 4); }
-
-	float x(void) const { return raw.x * PATH_POS_SCALE; }
-	float y(void) const { return raw.y * PATH_POS_SCALE; }
-	float z(void) const { return raw.z * PATH_POS_SCALE; }
-	void setPosition(float px, float py, float pz) {
-		raw.x = (int16)(px / PATH_POS_SCALE);
-		raw.y = (int16)(py / PATH_POS_SCALE);
-		raw.z = (int16)(pz / PATH_POS_SCALE);
-	}
-
-	float width(void) const { return raw.pathWidth * PATH_WIDTH_SCALE; }
-	void setWidth(float w) { raw.pathWidth = (uint8)clamp((int)(w / PATH_WIDTH_SCALE + 0.5f), 0, 255); }
-
-	NodeAddress address(void) const { return { raw.areaId, raw.nodeId }; }
-};
-
-struct AreaData {
-	bool loaded;
-	bool dirty;
-	char logicalPath[256];
-	char sourcePath[1024];
-	uint32 numNodes;
-	uint32 numVehicleNodes;
-	uint32 numPedNodes;
-	uint32 numCarPathLinks;
-	uint32 numAddresses;
-	std::vector<Node> nodes;
-	std::vector<DiskCarPathLink> naviNodes;
-	std::vector<NodeAddress> nodeLinks;
-	std::vector<CarPathLinkAddress> naviLinks;
-	std::vector<uint8> linkLengths;
-	std::vector<uint8> intersections;
-};
 
 enum LoadSourceMode
 {
@@ -200,9 +78,6 @@ static int gSelectedLinkIndex = -1;
 
 Node *hoveredNode;
 Node *selectedNode;
-static bool gBlockedCrossAreaNodeMove;
-static bool gBlockedCrossAreaNaviMove;
-
 static const rw::RGBA red = { 255, 0, 0, 255 };
 static const rw::RGBA green = { 0, 255, 0, 255 };
 static const rw::RGBA cyan = { 0, 255, 255, 255 };
@@ -482,37 +357,9 @@ static bool getRoadCross(uint8 info);
 static bool loadPreviewVehicleColorData(void);
 
 static bool
-readExact(const uint8 *data, size_t dataSize, size_t *offset, void *buf, size_t size)
-{
-	if(data == nil || offset == nil || *offset > dataSize || size > dataSize - *offset)
-		return false;
-	memcpy(buf, data + *offset, size);
-	*offset += size;
-	return true;
-}
-
-static bool
 writeExact(FILE *f, const void *buf, size_t size)
 {
 	return fwrite(buf, 1, size, f) == size;
-}
-
-template <class T>
-static void
-appendBytes(std::vector<uint8> &out, const T &value)
-{
-	const uint8 *src = (const uint8*)&value;
-	out.insert(out.end(), src, src + sizeof(T));
-}
-
-template <class T>
-static void
-appendBytes(std::vector<uint8> &out, const std::vector<T> &values)
-{
-	if(values.empty())
-		return;
-	const uint8 *src = (const uint8*)&values[0];
-	out.insert(out.end(), src, src + sizeof(T)*values.size());
 }
 
 static void
@@ -1830,8 +1677,8 @@ getPreviewTrafficVehicleFitWeight(const PreviewVehicleDef &vehicleDef, const Nod
 
 	bool narrowRoad = roadWidth <= 7.5f || totalLanes <= 2;
 	bool wideRoad = roadWidth >= 12.0f || totalLanes >= 4;
-	bool industrialRoad = node->highway();
-	bool localRoad = node->notHighway();
+	bool industrialRoad = node->speed() == 2;
+	bool localRoad = node->speed() == 0;
 
 	float weight = 1.0f;
 	if(vehicleDef.heavy){
@@ -2532,15 +2379,6 @@ getNode(NodeAddress addr)
 	return &area->nodes[addr.nodeId];
 }
 
-static uint8
-computeLinkLength(const Node &a, const Node &b)
-{
-	float dx = b.x() - a.x();
-	float dy = b.y() - a.y();
-	int len = (int)std::floor(std::sqrt(dx*dx + dy*dy) + 0.5f);
-	return (uint8)clamp(len, 0, 255);
-}
-
 static void
 alignNaviDirectionToAttachedNode(DiskCarPathLink &navi, const Node &attached)
 {
@@ -2551,12 +2389,11 @@ alignNaviDirectionToAttachedNode(DiskCarPathLink &navi, const Node &attached)
 		navi.dirX = 0;
 		navi.dirY = 0;
 	}else{
-		navi.dirX = (int8)clamp((int)std::floor(dx/len*100.0f + (dx >= 0.0f ? 0.5f : -0.5f)), -128, 127);
-		navi.dirY = (int8)clamp((int)std::floor(dy/len*100.0f + (dy >= 0.0f ? 0.5f : -0.5f)), -128, 127);
+		navi.dirX = (int8)clamp((int)std::round(dx/len*100.0f), -128, 127);
+		navi.dirY = (int8)clamp((int)std::round(dy/len*100.0f), -128, 127);
 	}
 }
 
-static void refreshMetadataForNode(const NodeAddress &changedAddr);
 static bool findReciprocalLinkSlot(const NodeAddress &from, const NodeAddress &to, uint16 *outAreaId, int *outSlot);
 
 static void
@@ -2565,6 +2402,8 @@ touchChangeSeq(void)
 	BumpChangeSeq();
 }
 
+#include "sapathhistory.inl"
+
 static void
 setAreaDirty(uint16 areaId, bool notifyChange)
 {
@@ -2572,6 +2411,7 @@ setAreaDirty(uint16 areaId, bool notifyChange)
 	if(area == nil)
 		return;
 	area->dirty = true;
+	editor.changed[areaId] = true;
 	if(notifyChange)
 		touchChangeSeq();
 }
@@ -2619,20 +2459,6 @@ static float
 getAreaMaxY(int areaId)
 {
 	return getAreaMinY(areaId) + AREA_SIZE;
-}
-
-static int
-findAreaIdForPosition(float x, float y)
-{
-	int gridX = clamp((int)((x + 3000.0f) / AREA_SIZE), 0, 7);
-	int gridY = clamp((int)((y + 3000.0f) / AREA_SIZE), 0, 7);
-	return gridY * 8 + gridX;
-}
-
-static bool
-positionBelongsToArea(int areaId, float x, float y)
-{
-	return findAreaIdForPosition(x, y) == areaId;
 }
 
 static bool
@@ -3987,18 +3813,18 @@ getPreviewTrafficLightCycleState(int trafficLightDir)
 static bool
 shouldPreviewTrafficCarStopForLight(const PreviewTrafficCar &car)
 {
-	DiskCarPathLink *nextNavi = getPreviewTrafficNavi(car.nextLinkAddr);
-	if(nextNavi == nil)
+	DiskCarPathLink *incoming = getPreviewTrafficNavi(car.currentLinkAddr);
+	if(incoming == nil)
 		return false;
 
-	int trafficLightState = getNaviTrafficLightState(*nextNavi);
+	int trafficLightState = getNaviTrafficLightState(*incoming);
 	if(trafficLightState == 0)
 		return false;
 
 	bool attachedToCurrent =
-		nextNavi->attachedAreaId == car.current.areaId &&
-		nextNavi->attachedNodeId == car.current.nodeId;
-	if(attachedToCurrent != getNaviTrafficLightDir(*nextNavi))
+		incoming->attachedAreaId == car.current.areaId &&
+		incoming->attachedNodeId == car.current.nodeId;
+	if(attachedToCurrent != getNaviTrafficLightDir(*incoming))
 		return false;
 
 	return getPreviewTrafficLightCycleState(trafficLightState) != PREVIEW_LIGHT_GREEN;
@@ -4277,7 +4103,7 @@ pickPreviewParkedSpawnState(uint32 &seed, PreviewParkedSpawnState *outState, flo
 				int oppositeLanes = getNaviOppositeLanes(*navi);
 				int totalLanes = max(1, sameLanes + oppositeLanes);
 				float carriageHalfWidth = max(avgWidth*0.45f, totalLanes * (LANE_WIDTH*0.5f));
-				float curbClearance = node.notHighway() ? 1.2f : 2.0f;
+				float curbClearance = node.speed() == 0 ? 1.2f : 2.0f;
 				float shoulderOffset = carriageHalfWidth + curbClearance;
 				float minProgress = 0.20f;
 				float maxProgress = 0.80f;
@@ -4310,9 +4136,9 @@ pickPreviewParkedSpawnState(uint32 &seed, PreviewParkedSpawnState *outState, flo
 					candidates.push_back(state);
 
 					float weight = (float)max(1, node.spawnProbability() + 1);
-					if(node.notHighway())
+					if(node.speed() == 0)
 						weight *= 1.9f;
-					if(node.highway())
+					if(node.speed() == 2)
 						weight *= 0.20f;
 					if(roadCross)
 						weight *= 0.18f;
@@ -4674,107 +4500,6 @@ clearAreas(void)
 }
 
 static bool
-parseAreaData(int areaId, const std::vector<uint8> &fileData, const char *sourcePath,
-              const char *logicalPath,
-              AreaData *outArea, size_t *outRequiredBytes, char *outReason, size_t outReasonSize)
-{
-	size_t offset = 0;
-	if(outRequiredBytes)
-		*outRequiredBytes = 0;
-	if(outReason && outReasonSize > 0)
-		outReason[0] = '\0';
-	if(fileData.empty()){
-		if(outReason && outReasonSize > 0)
-			snprintf(outReason, outReasonSize, "empty_data");
-		return false;
-	}
-	const uint8 *fileBytes = &fileData[0];
-
-	AreaData area = {};
-	if(logicalPath){
-		strncpy(area.logicalPath, logicalPath, sizeof(area.logicalPath)-1);
-		area.logicalPath[sizeof(area.logicalPath)-1] = '\0';
-	}
-	strncpy(area.sourcePath, sourcePath, sizeof(area.sourcePath)-1);
-	area.sourcePath[sizeof(area.sourcePath)-1] = '\0';
-
-	if(!readExact(fileBytes, fileData.size(), &offset, &area.numNodes, sizeof(area.numNodes)) ||
-	   !readExact(fileBytes, fileData.size(), &offset, &area.numVehicleNodes, sizeof(area.numVehicleNodes)) ||
-	   !readExact(fileBytes, fileData.size(), &offset, &area.numPedNodes, sizeof(area.numPedNodes)) ||
-	   !readExact(fileBytes, fileData.size(), &offset, &area.numCarPathLinks, sizeof(area.numCarPathLinks)) ||
-	   !readExact(fileBytes, fileData.size(), &offset, &area.numAddresses, sizeof(area.numAddresses))){
-		if(outRequiredBytes)
-			*outRequiredBytes = 5*sizeof(uint32);
-		if(outReason && outReasonSize > 0)
-			snprintf(outReason, outReasonSize, "short_header");
-		return false;
-	}
-
-	size_t numLinkSlots = area.numAddresses > 0 ? area.numAddresses + NUM_DYNAMIC_LINK_SLOTS : 0;
-	size_t requiredBytes = 5*sizeof(uint32) +
-		sizeof(DiskNode)*area.numNodes +
-		sizeof(DiskCarPathLink)*area.numCarPathLinks;
-	if(area.numAddresses > 0){
-		requiredBytes += sizeof(NodeAddress)*numLinkSlots;
-		requiredBytes += sizeof(CarPathLinkAddress)*area.numAddresses;
-		requiredBytes += sizeof(uint8)*numLinkSlots;
-		requiredBytes += sizeof(uint8)*numLinkSlots;
-	}
-	if(outRequiredBytes)
-		*outRequiredBytes = requiredBytes;
-
-	if(area.numNodes != area.numVehicleNodes + area.numPedNodes){
-		if(outReason && outReasonSize > 0)
-			snprintf(outReason, outReasonSize, "invalid_counts");
-		return false;
-	}
-
-	area.nodes.resize(area.numNodes);
-	for(uint32 i = 0; i < area.numNodes; i++){
-		if(!readExact(fileBytes, fileData.size(), &offset, &area.nodes[i].raw, sizeof(DiskNode))){
-			if(outReason && outReasonSize > 0)
-				snprintf(outReason, outReasonSize, "short_nodes");
-			return false;
-		}
-		area.nodes[i].ownerAreaId = areaId;
-		area.nodes[i].index = i;
-	}
-
-	area.naviNodes.resize(area.numCarPathLinks);
-	if(!area.naviNodes.empty() &&
-	   !readExact(fileBytes, fileData.size(), &offset,
-	              &area.naviNodes[0], sizeof(DiskCarPathLink)*area.naviNodes.size())){
-		if(outReason && outReasonSize > 0)
-			snprintf(outReason, outReasonSize, "short_navis");
-		return false;
-	}
-
-	if(area.numAddresses > 0){
-		area.nodeLinks.resize(numLinkSlots);
-		area.linkLengths.resize(numLinkSlots);
-		area.intersections.resize(numLinkSlots);
-		area.naviLinks.resize(area.numAddresses);
-		if(!readExact(fileBytes, fileData.size(), &offset,
-		              &area.nodeLinks[0], sizeof(NodeAddress)*numLinkSlots) ||
-		   !readExact(fileBytes, fileData.size(), &offset,
-		              &area.naviLinks[0], sizeof(CarPathLinkAddress)*area.naviLinks.size()) ||
-		   !readExact(fileBytes, fileData.size(), &offset,
-		              &area.linkLengths[0], sizeof(uint8)*numLinkSlots) ||
-		   !readExact(fileBytes, fileData.size(), &offset,
-		              &area.intersections[0], sizeof(uint8)*numLinkSlots)){
-			if(outReason && outReasonSize > 0)
-				snprintf(outReason, outReasonSize, "short_links");
-			return false;
-		}
-	}
-
-	area.loaded = true;
-	if(outArea)
-		*outArea = std::move(area);
-	return true;
-}
-
-static bool
 loadAreaFromSource(int areaId, ActiveLoadSource source)
 {
 	std::vector<uint8> fileData;
@@ -4909,8 +4634,7 @@ Reset(void)
 	gLastLoadFailureArea = -1;
 	gLastLoadFailurePath[0] = '\0';
 	gLastLoadFailureReason[0] = '\0';
-	gBlockedCrossAreaNodeMove = false;
-	gBlockedCrossAreaNaviMove = false;
+	editor = EditorState{};
 }
 
 void
@@ -4957,6 +4681,7 @@ EnsureLoaded(void)
 
 	gLoadFailed = !gLoadSucceeded;
 	if(gLoadSucceeded){
+		rememberAreas();
 		log("SAPaths: loaded %d streamed path areas from %s%s\n",
 		    NUM_PATH_AREAS,
 		    gActiveLoadSourceDetail[0] ? gActiveLoadSourceDetail : activeLoadSourceLabel(gActiveLoadSource),
@@ -5001,53 +4726,6 @@ findReciprocalLinkSlot(const NodeAddress &from, const NodeAddress &to, uint16 *o
 	return false;
 }
 
-static bool
-canMoveAttachedNavisWithNode(const NodeAddress &changedAddr, const rw::V3d &delta)
-{
-	if(std::abs(delta.x) < 0.0001f && std::abs(delta.y) < 0.0001f)
-		return true;
-
-	for(int areaId = 0; areaId < NUM_PATH_AREAS; areaId++){
-		AreaData &area = gAreas[areaId];
-		if(!area.loaded)
-			continue;
-		for(uint32 i = 0; i < area.naviNodes.size(); i++){
-			DiskCarPathLink &navi = area.naviNodes[i];
-			if(navi.attachedAreaId != changedAddr.areaId || navi.attachedNodeId != changedAddr.nodeId)
-				continue;
-			rw::V2d pos = getNaviPosition(navi);
-			if(!positionBelongsToArea(areaId, pos.x + delta.x, pos.y + delta.y))
-				return false;
-		}
-	}
-	return true;
-}
-
-static void
-moveAttachedNavisWithNode(const NodeAddress &changedAddr, const rw::V3d &delta)
-{
-	if(std::abs(delta.x) < 0.0001f && std::abs(delta.y) < 0.0001f)
-		return;
-
-	for(int areaId = 0; areaId < NUM_PATH_AREAS; areaId++){
-		AreaData &area = gAreas[areaId];
-		if(!area.loaded)
-			continue;
-
-		bool changed = false;
-		for(uint32 i = 0; i < area.naviNodes.size(); i++){
-			DiskCarPathLink &navi = area.naviNodes[i];
-			if(navi.attachedAreaId != changedAddr.areaId || navi.attachedNodeId != changedAddr.nodeId)
-				continue;
-			navi.x = (int16)clamp((int)std::floor((navi.x * NAVI_POS_SCALE + delta.x) / NAVI_POS_SCALE + (delta.x >= 0.0f ? 0.5f : -0.5f)), -32768, 32767);
-			navi.y = (int16)clamp((int)std::floor((navi.y * NAVI_POS_SCALE + delta.y) / NAVI_POS_SCALE + (delta.y >= 0.0f ? 0.5f : -0.5f)), -32768, 32767);
-			changed = true;
-		}
-		if(changed)
-			area.dirty = true;
-	}
-}
-
 bool
 HasSelectedNode(void)
 {
@@ -5065,115 +4743,36 @@ GetSelectedNodePosition(rw::V3d *pos)
 	return true;
 }
 
-static rw::V3d
-quantizeNodePosition(const rw::V3d &pos)
-{
-	int16 qx = (int16)(pos.x / PATH_POS_SCALE);
-	int16 qy = (int16)(pos.y / PATH_POS_SCALE);
-	int16 qz = (int16)(pos.z / PATH_POS_SCALE);
-	return {
-		qx * PATH_POS_SCALE,
-		qy * PATH_POS_SCALE,
-		qz * PATH_POS_SCALE
-	};
-}
-
 bool
 SetSelectedNodePosition(const rw::V3d &pos, bool notifyChange)
 {
-	EnsureLoaded();
-	if(selectedNode == nil)
-		return false;
-
-	rw::V3d current = getNodePosition(*selectedNode);
-	rw::V3d quantizedPos = quantizeNodePosition(pos);
-	rw::V3d delta = sub(quantizedPos, current);
-	if(length(delta) < 0.0001f)
-		return false;
-
-	gBlockedCrossAreaNodeMove = false;
-	gBlockedCrossAreaNaviMove = false;
-	if(!positionBelongsToArea(selectedNode->ownerAreaId, quantizedPos.x, quantizedPos.y)){
-		gBlockedCrossAreaNodeMove = true;
+	if(!selectedNode || !PathGraph::inRange(pos.x,pos.y,pos.z)){
+		editor.message = "Outside the San Andreas path grid.";
 		return false;
 	}
-
-	if(isVehicleNode(selectedNode) && !canMoveAttachedNavisWithNode(selectedNode->address(), delta)){
-		gBlockedCrossAreaNaviMove = true;
-		return false;
+	Node target = *selectedNode;
+	target.setPosition(pos.x,pos.y,pos.z);
+	auto delta = sub(getNodePosition(target),getNodePosition(*selectedNode));
+	if(length(delta) < 0.001f) return false;
+	PathGraph g;
+	if(!g.read(gAreas)) return report(g);
+	int id = g.id(selectedAddress());
+	if(!g.position(id,target.x(),target.y(),target.z())) return report(g);
+	for(auto addr : editor.extra){
+		int k = g.id(addr);
+		auto p = add(getNodePosition(*getNode(addr)),delta);
+		if(!g.position(k,p.x,p.y,p.z)) return report(g);
 	}
-
-	selectedNode->setPosition(quantizedPos.x, quantizedPos.y, quantizedPos.z);
-	setAreaDirty(selectedNode->ownerAreaId, notifyChange);
-	if(isVehicleNode(selectedNode))
-		moveAttachedNavisWithNode(selectedNode->address(), delta);
-	refreshMetadataForNode(selectedNode->address());
-	return true;
+	if(!g.refresh(id)) return report(g);
+	for(auto addr : editor.extra)
+		if(!g.refresh(g.id(addr))) return report(g);
+	return commit(g,id,!notifyChange || ImGui::IsMouseDown(0),true);
 }
 
 void
 CommitSelectedNodeEdit(void)
 {
-	EnsureLoaded();
-	if(selectedNode == nil)
-		return;
-	touchChangeSeq();
-}
-
-static void
-refreshMetadataForNode(const NodeAddress &changedAddr)
-{
-	Node *changed = getNode(changedAddr);
-	if(changed == nil)
-		return;
-
-	for(int areaId = 0; areaId < NUM_PATH_AREAS; areaId++){
-		AreaData &area = gAreas[areaId];
-		if(!area.loaded)
-			continue;
-
-		bool areaChanged = false;
-		for(uint32 i = 0; i < area.nodes.size(); i++){
-			Node &node = area.nodes[i];
-			NodeAddress nodeAddr = node.address();
-			for(int li = 0; li < node.numLinks(); li++){
-				int slot = node.raw.baseLinkId + li;
-				if(slot < 0 || slot >= (int)area.numAddresses || slot >= (int)area.nodeLinks.size())
-					continue;
-				NodeAddress linkedAddr = area.nodeLinks[slot];
-				if(!linkedAddr.isValid())
-					continue;
-				if(!(nodeAddr.areaId == changedAddr.areaId && nodeAddr.nodeId == changedAddr.nodeId) &&
-				   !(linkedAddr.areaId == changedAddr.areaId && linkedAddr.nodeId == changedAddr.nodeId))
-					continue;
-				Node *linked = getNode(linkedAddr);
-				if(linked == nil)
-					continue;
-				area.linkLengths[slot] = computeLinkLength(node, *linked);
-				areaChanged = true;
-			}
-		}
-		if(areaChanged)
-			area.dirty = true;
-	}
-}
-
-static void
-buildAreaFileData(const AreaData &area, std::vector<uint8> &out)
-{
-	out.clear();
-	appendBytes(out, area.numNodes);
-	appendBytes(out, area.numVehicleNodes);
-	appendBytes(out, area.numPedNodes);
-	appendBytes(out, area.numCarPathLinks);
-	appendBytes(out, area.numAddresses);
-	for(uint32 i = 0; i < area.nodes.size(); i++)
-		appendBytes(out, area.nodes[i].raw);
-	appendBytes(out, area.naviNodes);
-	appendBytes(out, area.nodeLinks);
-	appendBytes(out, area.naviLinks);
-	appendBytes(out, area.linkLengths);
-	appendBytes(out, area.intersections);
+	editor.dragging = false;
 }
 
 static void
@@ -5188,8 +4787,10 @@ drawNodeSphere(const rw::V3d &pos, const rw::RGBA &col, bool vehicle)
 		RenderWireSphere(&sphere, col, nil);
 }
 
+static bool matchesPreset(const Node *n);
+
 static void
-drawNodeSet(bool vehicles)
+drawNodeSet(bool vehicles, bool pickOnly = false)
 {
 	Ray ray;
 	ray.start = TheCamera.m_position;
@@ -5216,11 +4817,13 @@ drawNodeSet(bool vehicles)
 			sphere.center = p;
 			sphere.radius = NODE_DRAW_RADIUS;
 			float hitT = 0.0f;
-			if(IntersectRaySphere(ray, sphere, &hitT) && hitT >= 0.0f && hitT < hoveredNodeHitT){
+			if((!Editing() || editor.tool != Draw || matchesPreset(&node)) &&
+			   IntersectRaySphere(ray, sphere, &hitT) && hitT >= 0.0f && hitT < hoveredNodeHitT){
 				hoveredNode = &node;
 				hoveredNodeHitT = hitT;
 				c = cyan;
 			}
+			if(pickOnly) continue;
 			drawNodeSphere(p, c, vehicles);
 
 			for(int li = 0; li < node.numLinks(); li++){
@@ -5242,6 +4845,8 @@ drawNodeSet(bool vehicles)
 		}
 	}
 }
+
+static void drawArrow(const rw::V3d &, const rw::V3d &, float, rw::RGBA);
 
 static void
 drawVehicleLanes(void)
@@ -5277,14 +4882,20 @@ drawVehicleLanes(void)
 				rw::V3d up = { 0.0f, 0.0f, 1.0f };
 				rw::V3d right = normalize(cross(up, dir));
 				float laneOff = getLaneOffset(navi);
-				rw::V3d r1 = add(p, scale(right, laneOff*LANE_WIDTH));
-				rw::V3d r2 = add(q, scale(right, laneOff*LANE_WIDTH));
 				rw::V3d l1 = sub(p, scale(right, laneOff*LANE_WIDTH));
 				rw::V3d l2 = sub(q, scale(right, laneOff*LANE_WIDTH));
-				for(int l = 0; l < getNaviSameLanes(navi); l++)
-					RenderLine(sub(l1, scale(right, LANE_WIDTH*l)), sub(l2, scale(right, LANE_WIDTH*l)), green, green);
-				for(int l = 0; l < getNaviOppositeLanes(navi); l++)
-					RenderLine(add(r1, scale(right, LANE_WIDTH*l)), add(r2, scale(right, LANE_WIDTH*l)), green, green);
+				bool toward = navi.attachedAreaId == other->ownerAreaId && navi.attachedNodeId == other->index;
+				int lanes = toward ? getNaviSameLanes(navi) : getNaviOppositeLanes(navi);
+				for(int l = 0; l < lanes; ++l){
+					auto a = sub(l1,scale(right,LANE_WIDTH*l));
+					auto b = sub(l2,scale(right,LANE_WIDTH*l));
+					RenderLine(a,b,green,green);
+					if(Editing() && editor.arrows && TheCamera.distanceTo(p) < 120.f){
+						auto mid = scale(add(a,b),0.5f);
+						mid.z += 0.2f;
+						drawArrow(mid,dir,3.f,white);
+					}
+				}
 			}
 		}
 	}
@@ -5981,10 +5592,10 @@ choosePreviewTrafficSpeed(const PreviewVehicleAssets &assets, const Node *curren
 	float minSpeed = assets.heavy ? 2.4f : 3.2f;
 	float maxSpeed = assets.heavy ? 4.2f : 5.6f;
 	if(current){
-		if(current->highway()){
+		if(current->speed() == 2){
 			minSpeed += 1.1f;
 			maxSpeed += 1.6f;
-		}else if(current->notHighway()){
+		}else if(current->speed() == 0){
 			minSpeed -= 0.4f;
 			maxSpeed -= 0.6f;
 		}
@@ -6010,9 +5621,9 @@ getPreviewTrafficSegmentSpeedScale(const PreviewTrafficCar &car)
 	int nextTotalLanes = getNaviSameLanes(*nextNavi) + getNaviOppositeLanes(*nextNavi);
 	int laneCount = max(currentTotalLanes, nextTotalLanes);
 	float roadWidth = current->width();
-	if(current->highway())
+	if(current->speed() == 2)
 		scale *= 1.12f;
-	else if(current->notHighway())
+	else if(current->speed() == 0)
 		scale *= 0.92f;
 	if(laneCount >= 4 || roadWidth >= 12.0f)
 		scale *= 1.08f;
@@ -6661,16 +6272,16 @@ selectLinkedNode(int slot)
 
 static const char *behaviourTypeLabels[] = {
 	"0 - Default",
-	"1 - Roadblock",
-	"2 - Parking",
-	"3 - Unknown",
-	"4 - Unknown",
-	"5 - Unknown",
-	"6 - Unknown",
-	"7 - Unknown",
-	"8 - Unknown",
-	"9 - Unknown",
-	"10 - Unknown",
+	"1 - Parallel parking",
+	"2 - Perpendicular parking",
+	"3 - Valet",
+	"4 - Nightclub",
+	"5 - Deliveries",
+	"6 - Valet unload",
+	"7 - Nightclub unload",
+	"8 - Drive-through",
+	"9 - Drive-through window",
+	"10 - Deliveries unload",
 	"11 - Unknown",
 	"12 - Unknown",
 	"13 - Unknown",
@@ -6701,35 +6312,29 @@ drawNodeEditor(void)
 	ImGui::TextColored(nodeTypeColor, "%s  |  Area %d  Node %d",
 		isVehicle ? "Vehicle Node" : "Ped Node",
 		selectedNode->raw.areaId, selectedNode->raw.nodeId);
-	ImGui::TextDisabled("Source: %s", area->sourcePath[0] ? area->sourcePath : "(unknown)");
-	ImGui::TextDisabled("Stream area: %d  (grid %d, %d)  |  bounds X [%.0f, %.0f]  Y [%.0f, %.0f]",
+	ImGui::TextWrapped("Source: %s", area->sourcePath[0] ? area->sourcePath : "(unknown)");
+	ImGui::TextWrapped("Stream area: %d  (grid %d, %d)  |  bounds X [%.0f, %.0f]  Y [%.0f, %.0f]",
 		selectedNode->ownerAreaId,
 		getAreaGridX(selectedNode->ownerAreaId), getAreaGridY(selectedNode->ownerAreaId),
 		getAreaMinX(selectedNode->ownerAreaId), getAreaMaxX(selectedNode->ownerAreaId),
 		getAreaMinY(selectedNode->ownerAreaId), getAreaMaxY(selectedNode->ownerAreaId));
 	if(area->dirty)
 		ImGui::TextColored(ImVec4(1.0f, 0.8f, 0.2f, 1.0f), "Area has unsaved edits");
-	if(gBlockedCrossAreaNodeMove)
-		ImGui::TextColored(ImVec4(1.0f, 0.55f, 0.35f, 1.0f),
-			"Blocked: nodes cannot cross SA streamed area boundaries yet.");
-	if(gBlockedCrossAreaNaviMove)
-		ImGui::TextColored(ImVec4(1.0f, 0.55f, 0.35f, 1.0f),
-			"Blocked: moving this car node would push attached navis into another streamed area.");
-
 	ImGui::Separator();
 
 	float pos[3] = { selectedNode->x(), selectedNode->y(), selectedNode->z() };
 	if(ImGui::DragFloat3("Position", pos, 0.125f)){
 		SetSelectedNodePosition({ pos[0], pos[1], pos[2] }, true);
+		return;
 	}
-	ImGui::SetItemTooltip("World position of this node.\nDrag to move, or use the translate gizmo (W key) in the viewport.\nQuantized to 0.125 units (1/8). Nodes cannot cross area boundaries.");
+	ImGui::SetItemTooltip("World position of this node.\nDrag to move, or use the translate gizmo (W key) in the viewport.\nQuantized to 0.125 units (1/8). Moving across areas updates connected paths.");
 
-	float width = selectedNode->width();
-	if(ImGui::DragFloat("Path Width", &width, 0.0625f, 0.0f, 16.0f)){
-		selectedNode->setWidth(width);
+	float width = selectedNode->width()*2.f;
+	if(ImGui::DragFloat("Path Width", &width, 0.125f, 0.0f, 31.875f, "%.3f", ImGuiSliderFlags_AlwaysClamp)){
+		selectedNode->setWidth(width*0.5f);
 		markAreaDirty(selectedNode->ownerAreaId);
 	}
-	ImGui::SetItemTooltip("Width of the path at this node, in game units.\nAffects how far from the center vehicles/peds can deviate.\nQuantized to 0.0625 units (1/16).");
+	ImGui::SetItemTooltip("Width of the path at this node, in game units.\nAffects how far from the center vehicles/peds can deviate.\nQuantized to 0.125 units (1/8).");
 
 	ImGui::Separator();
 
@@ -6748,10 +6353,7 @@ drawNodeEditor(void)
 		selectedNode->setBehaviourType(behaviour);
 		markAreaDirty(selectedNode->ownerAreaId);
 	}
-	ImGui::SetItemTooltip("Special behaviour assigned to this node.\n"
-		"0 = Default (normal path node)\n"
-		"1 = Roadblock (police can set up roadblocks here)\n"
-		"2 = Parking (vehicles may park at this node)");
+	ImGui::SetItemTooltip("Special vehicle activity at this node. Roadblocks have a separate flag.");
 
 	ImGui::Separator();
 	ImGui::TextDisabled("Flags");
@@ -6782,11 +6384,13 @@ drawNodeEditor(void)
 	ImGui::SetItemTooltip("Road block flag on this node.\nNote: actual roadblock placement in vanilla SA is driven by\ndata/paths/roadblox.dat, not this flag alone.\nExact vanilla effect of this bit is not fully confirmed.");
 	ImGui::SameLine();
 	bool water = selectedNode->waterNode();
+	ImGui::BeginDisabled(!isVehicle || selectedNode->numLinks() > 0);
 	if(ImGui::Checkbox("Water Node", &water)){
 		selectedNode->setWaterNode(water);
 		markAreaDirty(selectedNode->ownerAreaId);
 	}
-	ImGui::SetItemTooltip("This is a boat/water path node.\nOnly boats will use this node for navigation.");
+	ImGui::EndDisabled();
+	ImGui::SetItemTooltip("Disconnect all segments before switching between roads and boat routes.");
 
 	bool dontWander = selectedNode->dontWander();
 	if(ImGui::Checkbox("Dont Wander", &dontWander)){
@@ -6795,20 +6399,12 @@ drawNodeEditor(void)
 	}
 	ImGui::SetItemTooltip("Peds will not wander to this node.\nPrevents idle pedestrians from walking here.");
 	ImGui::SameLine();
-	bool highway = selectedNode->highway();
-	if(ImGui::Checkbox("Highway", &highway)){
-		selectedNode->setHighway(highway);
+	int speed = selectedNode->speed();
+	const char *speeds[] = { "Slow", "Normal", "Fast", "Normal (3)" };
+	if(ImGui::Combo("Traffic speed", &speed, speeds, 4)){
+		selectedNode->setSpeed(speed);
 		markAreaDirty(selectedNode->ownerAreaId);
 	}
-	ImGui::SetItemTooltip("Marks this node as a highway node.\nPresent in vanilla path data but no confirmed gameplay\neffect found in the reversed SA source.");
-
-	bool notHighway = selectedNode->notHighway();
-	if(ImGui::Checkbox("Not Highway", &notHighway)){
-		selectedNode->setNotHighway(notHighway);
-		markAreaDirty(selectedNode->ownerAreaId);
-	}
-	ImGui::SetItemTooltip("Marks this node as explicitly not a highway.\nPresent in vanilla path data but no confirmed gameplay\neffect found in the reversed SA source.");
-	ImGui::SameLine();
 	bool switchedOffOriginal = selectedNode->switchedOffOriginal();
 	ImGui::BeginDisabled();
 	ImGui::Checkbox("Orig Switched Off", &switchedOffOriginal);
@@ -6827,9 +6423,9 @@ drawLinksEditor(void)
 
 	ensureSelectedLinkIndex();
 	ImGui::Separator();
-	ImGui::Text("Links (%d)", selectedNode->numLinks());
-	ImGui::SetItemTooltip("Outgoing connections from this node to other path nodes.\nEach link can have a navi node (lane waypoint) between the two endpoints.\nClick a row to inspect/edit that link's details below.");
-	if(ImGui::BeginTable("SAPathLinks", 8, ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg)){
+	if(!Editing()) ImGui::Text("Links (%d)", selectedNode->numLinks());
+	if(!Editing()) ImGui::SetItemTooltip("Outgoing connections from this node to other path nodes.\nEach link can have a navi node (lane waypoint) between the two endpoints.\nClick a row to inspect/edit that link's details below.");
+	if(!Editing() && ImGui::BeginTable("SAPathLinks", 8, ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg)){
 		ImGui::TableSetupColumn("#");
 		ImGui::TableSetupColumn("Target Node");
 		ImGui::TableSetupColumn("Length");
@@ -6847,7 +6443,7 @@ drawLinksEditor(void)
 			CarPathLinkAddress naviAddr = slot < (int)area->naviLinks.size() ? area->naviLinks[slot] : CarPathLinkAddress{ 0xFFFF };
 			DiskCarPathLink *navi = nil;
 			AreaData *naviArea = nil;
-			if(naviAddr.isValid()){
+			if(isVehicleNode(selectedNode) && naviAddr.isValid()){
 				naviArea = getArea(naviAddr.areaId());
 				if(naviArea && naviAddr.nodeId() < naviArea->naviNodes.size())
 					navi = &naviArea->naviNodes[naviAddr.nodeId()];
@@ -6864,8 +6460,12 @@ drawLinksEditor(void)
 			if(target.isValid()){
 				char targetLabel[32];
 				snprintf(targetLabel, sizeof(targetLabel), "%d:%d##sa_link_%d", target.areaId, target.nodeId, li);
-				if(ImGui::SmallButton(targetLabel))
+				if(ImGui::SmallButton(targetLabel)){
 					selectLinkedNode(slot);
+					editor.extra.clear();
+					ImGui::EndTable();
+					return;
+				}
 			}else{
 				ImGui::TextDisabled("none");
 			}
@@ -6902,14 +6502,14 @@ drawLinksEditor(void)
 		findReciprocalLinkSlot(sourceAddr, targetAddr, &reciprocalAreaId, &reciprocalSlot);
 
 	ImGui::Separator();
-	ImGui::Text("Selected Link %d", gSelectedLinkIndex);
+	ImGui::Text("Segment to %d:%d",targetAddr.areaId,targetAddr.nodeId);
 	if(hasReciprocal)
-		ImGui::TextDisabled("Reciprocal link found. Length and intersection flags are mirrored;\nnavi edits below apply only to this direction.");
+		ImGui::TextWrapped("Length and crossing settings apply in both directions.");
 	else if(targetAddr.isValid())
-		ImGui::TextDisabled("No reciprocal link found (one-way connection).");
+		ImGui::TextDisabled("Missing return link. One-way roads still need both links.");
 
 	int length = area->linkLengths[slot];
-	if(ImGui::SliderInt("Link Length", &length, 0, 255)){
+	if(ImGui::SliderInt("Link Length", &length, 1, 255, "%d", ImGuiSliderFlags_AlwaysClamp)){
 		area->linkLengths[slot] = (uint8)length;
 		markAreaDirty(selectedNode->ownerAreaId);
 		if(hasReciprocal){
@@ -6920,7 +6520,7 @@ drawLinksEditor(void)
 			}
 		}
 	}
-	ImGui::SetItemTooltip("Precomputed distance between the two nodes (0-255).\nUsed by the AI pathfinder to pick shortest routes.\nAutomatically recomputed when you move nodes with the gizmo.");
+	ImGui::SetItemTooltip("Precomputed distance between the two nodes (1-255).\nUsed by the AI pathfinder to pick shortest routes.\nAutomatically recomputed when you move nodes with the gizmo.");
 
 	bool roadCross = getRoadCross(area->intersections[slot]);
 	if(ImGui::Checkbox("Crosses Road", &roadCross)){
@@ -6962,7 +6562,7 @@ drawLinksEditor(void)
 				ImGui::SetItemTooltip("Navi nodes are lane waypoints placed between two path nodes.\n"
 					"They define road width, lane count, and traffic direction\n"
 					"for the road segment between this node and the target.");
-				if(ImGui::Button("Dump Preview Traffic Debug")){
+				if(!Editing() && ImGui::Button("Dump Preview Traffic Debug")){
 					dumpPreviewTrafficLinkDebug(sourceAddr, targetAddr, slot, naviAddr);
 					if(hasReciprocal){
 						AreaData *recArea = getArea(reciprocalAreaId);
@@ -6976,10 +6576,14 @@ drawLinksEditor(void)
 						}
 					}
 				}
-				ImGui::SetItemTooltip("Logs the selected link, its reciprocal direction when present, and any active or nearest preview cars.\nUse this on a problematic highway segment, then inspect the app log/terminal output.");
+				if(!Editing()) ImGui::SetItemTooltip("Logs the selected link, its reciprocal direction when present, and any active or nearest preview cars.\nUse this on a problematic highway segment, then inspect the app log/terminal output.");
 
 				float naviPos[2] = { navi.x * NAVI_POS_SCALE, navi.y * NAVI_POS_SCALE };
-				if(ImGui::DragFloat2("Navi Pos", naviPos, 0.125f)){
+				if(ImGui::DragFloat2("Navi Pos", naviPos, 0.125f, -3000.f, 2999.875f, "%.3f", ImGuiSliderFlags_AlwaysClamp)){
+					if(findAreaIdForPosition(naviPos[0],naviPos[1]) != naviAddr.areaId()){
+						editor.message = "Move the endpoints to transfer a lane waypoint across areas.";
+						return;
+					}
 					navi.x = (int16)(naviPos[0] / NAVI_POS_SCALE);
 					navi.y = (int16)(naviPos[1] / NAVI_POS_SCALE);
 					Node *attached = getNode({ navi.attachedAreaId, navi.attachedNodeId });
@@ -6996,7 +6600,6 @@ drawLinksEditor(void)
 					markAreaDirty(naviAddr.areaId());
 				}
 				ImGui::SetItemTooltip("Direction vector of traffic flow (X, Y).\nScaled to -100..100. Determines which way vehicles drive.\nUse 'Point Dir To Node' to auto-calculate from geometry.");
-				ImGui::SameLine();
 				if(ImGui::Button("Point Dir To Node")){
 					Node *attached = getNode({ navi.attachedAreaId, navi.attachedNodeId });
 					if(attached){
@@ -7008,31 +6611,33 @@ drawLinksEditor(void)
 
 				float naviWidth = getNaviWidth(navi);
 				if(ImGui::DragFloat("Navi Width", &naviWidth, 0.0625f, 0.0f, 16.0f)){
-					navi.pathWidth = (int8)clamp((int)(naviWidth / NAVI_WIDTH_SCALE + 0.5f), -128, 127);
+					navi.pathWidth = (uint8)clamp((int)(naviWidth / NAVI_WIDTH_SCALE + 0.5f), 0, 255);
 					markAreaDirty(naviAddr.areaId());
 				}
 				ImGui::SetItemTooltip("Total road width at this navi waypoint.\nAffects lane positioning and vehicle lateral offset.");
 
-				int same = getNaviSameLanes(navi);
-				if(ImGui::SliderInt("Same Dir Lanes", &same, 0, 7)){
-					setNaviSameLanes(navi, same);
-					markAreaDirty(naviAddr.areaId());
-				}
-				ImGui::SetItemTooltip("Number of lanes going in the same direction as the navi direction.\nThese are the 'right side' lanes (following traffic flow).");
+				if(!Editing()){
+					int same = getNaviSameLanes(navi);
+					if(ImGui::SliderInt("Same Dir Lanes", &same, getNaviOppositeLanes(navi) ? 0 : 1, 7, "%d", ImGuiSliderFlags_AlwaysClamp)){
+						setNaviSameLanes(navi, same);
+						markAreaDirty(naviAddr.areaId());
+					}
+					ImGui::SetItemTooltip("Number of lanes going in the same direction as the navi direction.\nThese are the 'right side' lanes (following traffic flow).");
 
-				int opposite = getNaviOppositeLanes(navi);
-				if(ImGui::SliderInt("Opposite Dir Lanes", &opposite, 0, 7)){
-					setNaviOppositeLanes(navi, opposite);
-					markAreaDirty(naviAddr.areaId());
-				}
-				ImGui::SetItemTooltip("Number of lanes going opposite to the navi direction.\nThese are the 'left side' / oncoming traffic lanes.\nSet to 0 for one-way roads.");
+					int opposite = getNaviOppositeLanes(navi);
+					if(ImGui::SliderInt("Opposite Dir Lanes", &opposite, same ? 0 : 1, 7, "%d", ImGuiSliderFlags_AlwaysClamp)){
+						setNaviOppositeLanes(navi, opposite);
+						markAreaDirty(naviAddr.areaId());
+					}
+					ImGui::SetItemTooltip("Number of lanes going opposite to the navi direction.\nThese are the 'left side' / oncoming traffic lanes.\nSet to 0 for one-way roads.");
 
+				}
 				bool tlDir = getNaviTrafficLightDir(navi);
 				if(ImGui::Checkbox("Traffic Light Direction", &tlDir)){
 					setNaviTrafficLightDir(navi, tlDir);
 					markAreaDirty(naviAddr.areaId());
 				}
-				ImGui::SetItemTooltip("Whether this navi's traffic flow matches the traffic light cycle.\nUsed to sync vehicle stopping with light phases.");
+				ImGui::SetItemTooltip("Checked: stop traffic approaching node %d:%d.\nUnchecked: stop traffic approaching the other end.",navi.attachedAreaId,navi.attachedNodeId);
 				ImGui::SameLine();
 				bool bridge = getNaviBridgeLights(navi);
 				if(ImGui::Checkbox("Bridge Lights", &bridge)){
@@ -7098,91 +6703,10 @@ writeBufferToPath(const char *path, const std::vector<uint8> &data)
 	if(f == nil)
 		return false;
 	bool ok = data.empty() ? true : writeExact(f, &data[0], data.size());
-	fclose(f);
-	return ok;
+	return fclose(f) == 0 && ok;
 }
 
-bool
-SaveDirtyAreas(int *savedAreas)
-{
-	EnsureLoaded();
-	if(!gLoadSucceeded)
-		return false;
-
-	int count = 0;
-	for(int areaId = 0; areaId < NUM_PATH_AREAS; areaId++){
-		AreaData &area = gAreas[areaId];
-		if(!area.loaded || !area.dirty)
-			continue;
-
-		std::vector<uint8> data;
-		buildAreaFileData(area, data);
-
-		char logicalPath[64];
-		if(!buildAreaLogicalPathForActiveSource(areaId, logicalPath, sizeof(logicalPath))){
-			log("SAPaths: failed to build logical path for area %d\n", areaId);
-			return false;
-		}
-
-		bool ok = false;
-		if(gSaveDestination == SAVE_DESTINATION_MODLOADER){
-			char exportPath[1024];
-			if(!BuildModloaderLogicalExportPath(logicalPath, exportPath, sizeof(exportPath))){
-				log("SAPaths: failed to resolve export path for area %d\n", areaId);
-				return false;
-			}
-			ok = writeBufferToPath(exportPath, data);
-			if(!ok){
-				log("SAPaths: couldn't write %s\n", exportPath);
-				return false;
-			}
-		}else if(gActiveLoadSource == ACTIVE_LOAD_SOURCE_LOOSE){
-			ok = writeBufferToPath(area.sourcePath, data);
-			if(!ok){
-				log("SAPaths: couldn't write %s\n", area.sourcePath);
-				return false;
-			}
-		}else{
-			int entryBytes = 0;
-			bool compressed = false;
-			bool looseOverride = false;
-			char resolvedPath[1024];
-			if(!GetCdImageEntryInfoByLogicalPath(logicalPath, &entryBytes, &compressed, &looseOverride,
-			                                     resolvedPath, sizeof(resolvedPath))){
-				log("SAPaths: failed to resolve IMG entry metadata for %s\n", logicalPath);
-				return false;
-			}
-			if(compressed){
-				log("SAPaths: refusing direct save to compressed IMG entry %s\n", logicalPath);
-				return false;
-			}
-			if(looseOverride){
-				ok = WriteCdImageEntryByLogicalPath(logicalPath, data.empty() ? nil : &data[0], (int)data.size());
-			}else{
-				if((int)data.size() > entryBytes){
-					log("SAPaths: rebuilt area %d (%d bytes) exceeds IMG span %d in %s\n",
-					    areaId, (int)data.size(), entryBytes, resolvedPath);
-					return false;
-				}
-				std::vector<uint8> padded(entryBytes, 0);
-				if(!data.empty())
-					memcpy(&padded[0], &data[0], data.size());
-				ok = WriteCdImageEntryByLogicalPath(logicalPath, padded.empty() ? nil : &padded[0], (int)padded.size());
-			}
-			if(!ok){
-				log("SAPaths: couldn't write %s\n", resolvedPath);
-				return false;
-			}
-		}
-
-		area.dirty = false;
-		count++;
-	}
-
-	if(savedAreas)
-		*savedAreas = count;
-	return true;
-}
+#include "sapathsave.inl"
 
 bool
 CollectDirtyAreaBackupFiles(std::vector<BackupFile> &files)
@@ -7208,6 +6732,8 @@ CollectDirtyAreaBackupFiles(std::vector<BackupFile> &files)
 	return true;
 }
 
+#include "sapatheditor.inl"
+
 bool
 HasInfoToShow(void)
 {
@@ -7218,6 +6744,7 @@ HasInfoToShow(void)
 void
 DrawInfoPanel(void)
 {
+	if(!ImGui::IsMouseDown(0)) editor.dragging = false;
 	EnsureLoaded();
 
 	int dirtyAreas = GetDirtyAreaCount();
@@ -7264,13 +6791,8 @@ DrawInfoPanel(void)
 		return;
 	}
 
-	if(ImGui::Button("Save SA Path Areas")){
-		int saved = 0;
-		if(SaveDirtyAreas(&saved))
-			Toast(TOAST_SAVE, "Saved %d SA path area(s)", saved);
-		else
-			Toast(TOAST_SAVE, "Failed to save SA path areas");
-	}
+	if(!Editing() && !IsIplMapDocumentOpen() && ImGui::Button("Open Path Editor")) ToggleEditor();
+	if(ImGui::Button("Save SA Path Areas")) savePathsFromPanel();
 	ImGui::SameLine();
 	ImGui::Text("Dirty areas: %d", dirtyAreas);
 
@@ -7291,7 +6813,7 @@ DrawInfoPanel(void)
 		ImGui::BulletText("Hover over any field below for a description of what it does in-game");
 		ImGui::Spacing();
 		ImGui::TextWrapped(
-			"Nodes cannot be moved across area boundaries. "
+			"Use Path Editor to draw, connect and test routes. "
 			"Edits are held in memory until you click Save.");
 		ImGui::TreePop();
 	}
@@ -7305,6 +6827,7 @@ DrawInfoPanel(void)
 
 	drawNodeEditor();
 	drawLinksEditor();
+	recordChange(ImGui::IsMouseDown(0));
 }
 
 }

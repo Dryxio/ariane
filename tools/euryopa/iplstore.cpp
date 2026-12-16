@@ -105,7 +105,7 @@ LoadIpl(int slot, const char *sceneName)
 		if(buffer)
 			looseFile = true;
 	}
-	if(looseFile && *(uint32*)buffer != 0x79726E62){
+	if(looseFile && (size < 32 || *(uint32*)buffer != 0x79726E62)){
 		free(buffer);
 		buffer = nil;
 		looseFile = false;
@@ -119,6 +119,7 @@ LoadIpl(int slot, const char *sceneName)
 		file = GetGameFileFromImage(ipl->imageIndex);
 	}
 
+	if(!buffer || size < 32) return;
 	if(*(uint32*)buffer == 0x79726E62){	// bnry
 		int16 numInsts = *(int16*)(buffer+4);
 		insts = (FileObjectInstance*)(buffer + *(int32*)(buffer+0x1C));
