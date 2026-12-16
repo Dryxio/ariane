@@ -512,9 +512,21 @@ RefreshCdImageMappings(void)
 static uint8*
 DecompressFile(uint8 *src, int *size);
 
+static bool
+seekImageSector(FILE *f, uint32 sector)
+{
+	if(!f) return false;
+#ifdef _WIN32
+	return _fseeki64(f, (long long)sector*2048, SEEK_SET) == 0;
+#else
+	return fseeko(f, (off_t)sector*2048, SEEK_SET) == 0;
+#endif
+}
+
 static uint8*
 ReadDirEntryData(CdImage *cdimg, DirEntry *de, int *size, const char **outLooseOverridePath)
 {
+	if(size) *size = 0;
 	if(outLooseOverridePath)
 		*outLooseOverridePath = nil;
 
@@ -559,8 +571,10 @@ ReadDirEntryData(CdImage *cdimg, DirEntry *de, int *size, const char **outLooseO
 	}
 
 	de->overridden = 0;
-	fseek(cdimg->file, de->position*2048, SEEK_SET);
-	fread(streamingBuffer, 1, de->archiveSize*2048, cdimg->file);
+	size_t bytes = (size_t)de->archiveSize*2048;
+	if(!bytes || !streamingBuffer || !seekImageSector(cdimg->file,de->position) ||
+	   fread(streamingBuffer, 1, bytes, cdimg->file) != bytes)
+		return nil;
 	if(*(uint32*)streamingBuffer == 0x67A3A1CE)
 		return DecompressFile(streamingBuffer, size);
 	if(size)
@@ -680,7 +694,7 @@ ReadCdImageEntryByLogicalPathMinSize(const char *logicalPath, size_t minSize,
 	}
 
 	data.resize(minSize);
-	fseek(cdimg->file, de->position*2048, SEEK_SET);
+	if(!seekImageSector(cdimg->file,de->position)) return false;
 	size_t read = fread(&data[0], 1, minSize, cdimg->file);
 	data.resize(read);
 	return read > 0;
@@ -965,12 +979,11 @@ WriteFileToImage(int i, uint8 *data, int size)
 		cdimg->file = fopen(cdimg->sourcePath, "rb");
 		return false;
 	}
-	fseek(f, de->position*2048, SEEK_SET);
-	size_t written = fwrite(data, 1, size, f);
-	fflush(f);
-	fclose(f);
+	size_t written = seekImageSector(f,de->position) ? fwrite(data, 1, size, f) : 0;
+	bool flushed = fflush(f) == 0;
+	bool closed = fclose(f) == 0;
 	cdimg->file = fopen(cdimg->sourcePath, "rb");
-	if(written != (size_t)size){
+	if(written != (size_t)size || !flushed || !closed || !cdimg->file){
 		log("WriteFileToImage: short write for %s in %s (source %s): wrote %d/%d bytes at sector %d\n",
 		    de->name, cdimg->logicalName, cdimg->sourcePath,
 		    (int)written, size, de->position);

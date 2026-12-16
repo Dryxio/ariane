@@ -29,12 +29,25 @@ CPad::UpdatePads(void)
 	oldMouseState = newMouseState;
 	newMouseState = tempMouseState;
 	if(clickState == 2) clickState = 0;
+	// A short path click tolerates hand motion. Once the drag exceeds the
+	// threshold, returning to the starting pixel must not place a node.
+	static bool pathPress;
+	if(clickState == 1 && pathPress){
+		float dx = float(newMouseState.x-clickx), dy = float(newMouseState.y-clicky);
+		if(dx*dx+dy*dy > 16.f || !SAPaths::Editing() ||
+		   (newMouseState.btns && newMouseState.btns != oldMouseState.btns)) clickState = 3;
+	}
+	if(clickState == 3){
+		if(!newMouseState.btns) clickState = 0;
+		return;
+	}
 	if(clickState == 0 && newMouseState.btns & (newMouseState.btns ^ oldMouseState.btns)){
 		clickState = 1;
+		pathPress = SAPaths::Editing() && (newMouseState.btns == 1 || newMouseState.btns == 4);
 		clickx = newMouseState.x;
 		clicky = newMouseState.y;
 	}else if(clickState == 1 && newMouseState.btns == 0){
-		if(newMouseState.x == clickx && newMouseState.y == clicky){
+		if(pathPress || (newMouseState.x == clickx && newMouseState.y == clicky)){
 			clickState = 2;
 			// get bit of leftmost released button
 			clickbtn = oldMouseState.btns & ~(oldMouseState.btns-1);

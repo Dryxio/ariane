@@ -44,7 +44,8 @@ CCamera::Process(void)
 
 	// Mouse
 	// first person (LMB outside brush mode; RMB-drag while brushing so LMB stays free for painting)
-	bool lookLmb = !gBrushMode && !gRectSelectActive && CPad::IsMButtonDown(1);
+	bool lookLmb = !gBrushMode && !gRectSelectActive && CPad::IsMButtonDown(1) &&
+	               !(SAPaths::Editing() && CPad::clickState == 1);
 	bool lookRmb = gBrushMode && CPad::IsMButtonDown(3);
 	if(!blockMouse && (lookLmb || lookRmb)){
 		if(CPad::IsAltDown() && CPad::IsCtrlDown()){

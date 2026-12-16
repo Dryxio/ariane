@@ -14,6 +14,16 @@ struct BackupFile {
 extern Node *hoveredNode;
 extern Node *selectedNode;
 
+bool Editing();
+bool CanTranslate();
+void ToggleEditor();
+void HandleEditor();
+void DrawEditor();
+bool DeferOverwrite(void (*resume)());
+void DrawOverwritePrompt();
+void RenderEditor();
+void History(bool redo);
+void DeleteNodes(bool reconnect);
 void Reset(void);
 void EnsureLoaded(void);
 bool HasSelectedNode(void);

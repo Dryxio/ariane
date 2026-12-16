@@ -36,7 +36,7 @@ Use it as a regular map editor, or let your AI explore and edit alongside you.
 
 ### World tools
 
-- Edit San Andreas water and path nodes
+- Edit San Andreas water and [draw, connect and test San Andreas paths](docs/path-editor.md)
 - Control time, weather, rendering distance and post-processing while you work
 - Inspect collisions, zones, object information and other map data
 

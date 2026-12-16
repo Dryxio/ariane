@@ -324,6 +324,11 @@ ObjectDef::LoadAtomic(void)
 	}else{
 		buffer = ReadFileFromImage(this->m_imageIndex, &size);
 	}
+	if(!buffer || size <= 0){
+		if(looseFile) free(buffer);
+		CantLoad();
+		return;
+	}
 	stream.open((uint8*)buffer, size);
 	clump = loadclump(&stream);
 	if(clump){
@@ -371,6 +376,11 @@ ObjectDef::LoadClump(void)
 		looseFile = true;
 	}else{
 		buffer = ReadFileFromImage(this->m_imageIndex, &size);
+	}
+	if(!buffer || size <= 0){
+		if(looseFile) free(buffer);
+		CantLoad();
+		return;
 	}
 	stream.open((uint8*)buffer, size);
 	clump = loadclump(&stream);

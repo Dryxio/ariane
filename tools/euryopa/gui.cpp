@@ -1713,6 +1713,10 @@ saveAllIpls(const char *onlyScene = nil)
 	FileLoader::BinaryIplSaveResult binaryResult = {};
 	bool waterSaveOk = true;
 
+	if(onlyScene == nil && isSA() && SAPaths::HasDirtyAreas() && !SAPaths::SaveDirtyAreas()){
+		Toast(TOAST_SAVE, "Path save failed. Check Path Editor for details.");
+		return false;
+	}
 	if(onlyScene == nil && gSaveDestination == SAVE_DESTINATION_MODLOADER)
 		removeLegacyWholeMapOverrides();
 	if(onlyScene && sceneNeedsSave(onlyScene) && numSaved < 512){
@@ -1885,8 +1889,16 @@ toastCurrentMapSaved(void)
 }
 
 static void
+saveMapWithPrompt(void)
+{
+	if(!IsIplMapDocumentOpen() && isSA() && SAPaths::DeferOverwrite(saveMapWithPrompt)) return;
+	if(saveCurrentMap()) toastCurrentMapSaved();
+}
+
+static void
 testInGame(void)
 {
+	if(!IsIplMapDocumentOpen() && isSA() && SAPaths::DeferOverwrite(testInGame)) return;
 	if(IsIplMapDocumentExternal()){
 		ToastFor(TOAST_SAVE, 6.0f,
 		         "Test in Game is unavailable: this external IPL is not registered in gta.dat or Mod Loader");
@@ -3819,8 +3831,7 @@ uiMainmenu(void)
 				ICON_FA_FLOPPY_DISK " Save All IPLs";
 			if(ImGui::MenuItem(saveLabel, "Ctrl+S")){
 				finishTransformPanelEdit();
-				if(saveCurrentMap())
-					toastCurrentMapSaved();
+				saveMapWithPrompt();
 			}
 			if(IsIplMapDocumentOpen())
 				ImGui::SetItemTooltip(sceneHasRelatedStreamingFamily(GetIplMapDocumentLogicalPath()) ?
@@ -3910,6 +3921,7 @@ uiMainmenu(void)
 				if(ImGui::MenuItem(ICON_FA_EYE " View", "V", showViewWindow)) { showViewWindow ^= 1; }
 				if(ImGui::MenuItem(ICON_FA_PAINTBRUSH " Rendering", "R", showRenderingWindow)) { showRenderingWindow ^= 1; }
 			if(ImGui::MenuItem(ICON_FA_WRENCH " Tools", "X", showToolsWindow)) { showToolsWindow ^= 1; }
+			if(isSA() && ImGui::MenuItem("Path Editor", nil, SAPaths::Editing(), !IsIplMapDocumentOpen())) SAPaths::ToggleEditor();
 			if(ImGui::MenuItem(ICON_FA_CIRCLE_INFO " Object Info", "I", showInstanceWindow)) { showInstanceWindow ^= 1; }
 			if(ImGui::MenuItem(ICON_FA_PEN " Editor", "E", showEditorWindow)) { showEditorWindow ^= 1; }
 			if(ImGui::MenuItem(ICON_FA_MAGNIFYING_GLASS " Object Browser", "B", showBrowserWindow)) { showBrowserWindow ^= 1; }
@@ -3952,6 +3964,10 @@ uiMainmenu(void)
 			ImGui::Separator();
 		}
 
+		if(isSA() && SAPaths::HasDirtyAreas() && !IsIplMapDocumentOpen()){
+			if(ImGui::SmallButton("Unsaved paths") && !SAPaths::Editing()) SAPaths::ToggleEditor();
+			ImGui::SetItemTooltip("%d modified areas. Open Path Editor to review.",SAPaths::GetDirtyAreaCount());
+		}
 		if(ImGui::ArrowButton("##intdec", ImGuiDir_Left) && currentArea > 0)
 			currentArea--;
 		ImGui::SameLine(0, 2);
@@ -4947,6 +4963,7 @@ uiView(void)
 	ImGui::Checkbox("Draw Legacy Ped Paths", &gRenderLegacyPedPaths);
 	if(isSA()){
 		ImGui::SeparatorText("San Andreas Streamed Paths");
+		if(!IsIplMapDocumentOpen() && ImGui::Button(SAPaths::Editing() ? "Close Path Editor" : "Open Path Editor")) SAPaths::ToggleEditor();
 		ImGui::Checkbox("Draw SA Car Paths", &gRenderSaCarPaths);
 		if(gRenderSaCarPaths){
 			ImGui::Indent();
@@ -4970,7 +4987,7 @@ uiView(void)
 			ImGui::Unindent();
 		}
 		ImGui::Checkbox("Draw SA Area Grid", &gRenderSaAreaGrid);
-		ImGui::SetItemTooltip("Show the 8x8 area grid boundaries (750 unit cells).\nNodes cannot be moved across these boundaries.");
+		ImGui::SetItemTooltip("Show the 8x8 area grid boundaries (750 unit cells).\nPath Editor automatically updates area references.");
 	}
 
 
@@ -7322,7 +7339,7 @@ uiInstWindow(void)
 		if(Path::selectedNode)// && Path::selectedNode->isDetached())
 		if(ImGui::CollapsingHeader("Legacy Paths"))
 			uiPathInfo(nil);
-		if(SAPaths::HasInfoToShow()){
+		if(!SAPaths::Editing() && SAPaths::HasInfoToShow()){
 			if(gSaNodeJustSelected)
 				ImGui::SetNextItemOpen(true);
 			if(ImGui::CollapsingHeader("San Andreas Streamed Paths"))
@@ -8183,7 +8200,7 @@ gui(void)
 	}
 
 	// Copy/Paste (not in water edit mode)
-	if(allowEditorShortcuts && !WaterLevel::gWaterEditMode){
+	if(allowEditorShortcuts && !WaterLevel::gWaterEditMode && !SAPaths::Editing()){
 		if(CPad::IsCtrlDown() && CPad::IsKeyJustDown('C')){
 			finishTransformPanelEdit();
 			int before = 0;
@@ -8234,7 +8251,8 @@ gui(void)
 
 	// Delete
 	if(allowEditorShortcuts && (CPad::IsKeyJustDown(KEY_DEL) || CPad::IsKeyJustDown(KEY_BACKSP))){
-		if(WaterLevel::gWaterEditMode){
+		if(SAPaths::Editing()) SAPaths::DeleteNodes(false);
+		else if(WaterLevel::gWaterEditMode){
 			int count = WaterLevel::GetNumSelectedPolys();
 			if(count > 0){
 				WaterLevel::DeleteSelectedWaterPolys();
@@ -8253,7 +8271,8 @@ gui(void)
 
 	// Undo/Redo
 	if(allowEditorShortcuts && CPad::IsCtrlDown() && CPad::IsKeyJustDown('Z')){
-		if(WaterLevel::gWaterEditMode){
+		if(SAPaths::Editing()) SAPaths::History(false);
+		else if(WaterLevel::gWaterEditMode){
 			if(WaterLevel::WaterCanUndo()){
 				WaterLevel::WaterUndo();
 				Toast(TOAST_UNDO_REDO, "Water Undo");
@@ -8265,7 +8284,8 @@ gui(void)
 		}
 	}
 	if(allowEditorShortcuts && CPad::IsCtrlDown() && CPad::IsKeyJustDown('Y')){
-		if(WaterLevel::gWaterEditMode){
+		if(SAPaths::Editing()) SAPaths::History(true);
+		else if(WaterLevel::gWaterEditMode){
 			if(WaterLevel::WaterCanRedo()){
 				WaterLevel::WaterRedo();
 				Toast(TOAST_UNDO_REDO, "Water Redo");
@@ -8290,8 +8310,7 @@ gui(void)
 			}
 		}else{
 			finishTransformPanelEdit();
-			if(saveCurrentMap())
-				toastCurrentMapSaved();
+			saveMapWithPrompt();
 		}
 	}
 
@@ -8341,10 +8360,12 @@ gui(void)
 		static SAPaths::Node *prevSaNode = nil;
 		gSaNodeJustSelected = SAPaths::selectedNode != nil && SAPaths::selectedNode != prevSaNode;
 		prevSaNode = SAPaths::selectedNode;
-		if(gSaNodeJustSelected)
+		if(gSaNodeJustSelected && !SAPaths::Editing())
 			showInstanceWindow = true;
 	}
 	if(!CPad::IsCtrlDown() && !CPad::IsShiftDown() && CPad::IsKeyJustDown('I')) showInstanceWindow ^= 1;
+	SAPaths::DrawEditor();
+	SAPaths::DrawOverwritePrompt();
 	if(showInstanceWindow) uiInstWindow();
 
 	if(!CPad::IsCtrlDown() && !CPad::IsShiftDown() && CPad::IsKeyJustDown('E')) showEditorWindow ^= 1;
