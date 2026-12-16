@@ -25,7 +25,9 @@ Use it as a regular map editor, or let your AI explore and edit alongside you.
 - Browse objects in list or thumbnail views, with categories, IDE filters, search and favorites
 - Preview models in 3D before placing them
 - Build reusable prefabs from map selections, then browse, import and place them as a group
-- Import custom DFF models and TXD textures
+- Import custom DFF models in GTA III, Vice City and San Andreas. Choose a TXD file or **Find TXD** to reuse an existing texture dictionary. Supply a compatible COL or let Ariane generate collision geometry.
+
+Choose **File → Import Custom Object** or drop a DFF into Ariane. Check the suggested ID against your game limits. GTA III and Vice City use COL1. Leave the COL field empty to generate one. Import writes assets and definitions to `modloader/Ariane` immediately. Save the map to keep the placement.
 
 ### Saving and iteration
 
@@ -79,7 +81,7 @@ Available for **Windows x64** and **macOS Apple Silicon**, with real San Andreas
 
 ### Quick example: start the editor, then inspect its camera (macOS/Linux)
 
-After following the installation guide above, launch the **agent-enabled** editor in one terminal:
+Use Python 3.10 or later and the editor from the Alpha bundle. After following the installation guide above, launch the **agent-enabled** editor in one terminal:
 
 ```sh
 cd "/path/to/GTA San Andreas"
@@ -148,7 +150,13 @@ make -C build config=release_macos-amd64-gl3 euryopa
 
 ### Windows
 
-Run these commands from a Visual Studio developer shell:
+1. Install [Visual Studio](https://visualstudio.microsoft.com/downloads) or [Visual Studio Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools).
+    Ensure you select "MSVC v142 - VS 2019 C++ x64/x86 build tools" from the "Individual components" tab in the Visual Studio Installer.
+2. Run these commands from a Visual Studio developer shell:
+
+Use `--channel=PE` instead when building the PE/FLA channel.
+
+#### Command Prompt
 
 ```bat
 set LIBRW=C:\path\to\librw-ariane
@@ -159,10 +167,16 @@ msbuild build\librw.sln /p:Configuration=Release /p:Platform=win-amd64-d3d9 /t:l
 popd
 
 premake5 vs2019 --channel=master
-msbuild build\librwgta.sln /p:Configuration=Release /p:Platform=win-amd64-d3d9 /t:librwgta;euryopa /m
+msbuild build\librwgta.sln /p:Configuration=Release /p:Platform=win-amd64-d3d9 /t:librwgta,euryopa /m
 ```
 
-Use `--channel=PE` instead when building the PE/FLA channel.
+#### PowerShell
+
+From the Ariane repository root in a Visual Studio developer shell, run
+
+```pwsh
+.\scripts\build.ps1 -LibrwPath 'C:\path\to\librw-ariane' -Channel master
+```
 
 ## License
 
