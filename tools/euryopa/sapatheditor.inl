@@ -66,7 +66,8 @@ static const char *targetError(Node *target, const rw::V3d &p) {
 	if(editor.tool == Connect && dist > 255.f) return "Over 255 m. Use Draw to add intermediate nodes.";
 	if(editor.tool == Draw && dist > PATH_DRAW_DIST) return "Over 300 m. Add a nearer point first.";
 	if((editor.tool == Connect || editor.tool == Draw) && target &&
-	   findReciprocalLinkSlot(selectedAddress(),target->address(),nil,nil))
+	   (findReciprocalLinkSlot(selectedAddress(),target->address(),nil,nil) ||
+	    findReciprocalLinkSlot(target->address(),selectedAddress(),nil,nil)))
 		return "Already connected. Use Select to edit this segment.";
 	return nil;
 }
@@ -176,7 +177,12 @@ static void editGroup(GroupAction action) {
 		}
 		for(int k : ids){
 			for(auto e : g.vertices[k].edges){
-				if(e.to <= k || copies[e.to] < 0) continue;
+				if(copies[e.to] < 0) continue;
+				if(!g.vertices[k].vehicle){
+					if(!g.addPedArc(copies[k],copies[e.to],e)){ report(g); return; }
+					continue;
+				}
+				if(e.to <= k) continue;
 				auto style = e.nav >= 0 ? g.navs[e.nav].data : DiskCarPathLink{};
 				bool toward = e.nav >= 0 && g.navs[e.nav].attached == e.to;
 				if(!g.connect(copies[k],copies[e.to],0,0,e.flags,&style,toward)){ report(g); return; }
@@ -256,6 +262,7 @@ static void drawTo(rw::V3d point) {
 
 static bool reroute(PathGraph &g, int from, int to) {
 	if(!g.compatible(from,to)) return g.fail("Choose nodes on the same network.");
+	if(!g.vertices[from].vehicle) return g.mergePed(from,to);
 	auto edges = g.vertices[from].edges;
 	for(auto e : edges){
 		if(e.to != to && g.vertices[to].edge(e.to) >= 0)
@@ -355,7 +362,11 @@ void DeleteNodes(bool reconnect) {
 	if(reconnect){
 		if(v.edges.size() != 2 || !editor.extra.empty()) return;
 		int b = v.edges.front().to;
-		if(!g.disconnect(a,b) || !reroute(g,a,b)){ report(g); return; }
+		if(b == a || v.edges.back().to == a || b == v.edges.back().to){
+			editor.message = "Reconnect needs two distinct neighbours.";
+			return;
+		}
+		if((v.vehicle && !g.disconnect(a,b)) || !reroute(g,a,b)){ report(g); return; }
 		commit(g,b);
 		return;
 	}
@@ -373,6 +384,7 @@ static void segmentAction(int action) {
 	if(gSelectedLinkIndex < 0 || gSelectedLinkIndex >= (int)v.edges.size()) return;
 	auto e = v.edges[gSelectedLinkIndex];
 	if(action == 0){
+		if(e.to == a){ editor.message = "Cannot split a self-link."; return; }
 		auto p = scale(add(getNodePosition(v.node),getNodePosition(g.vertices[e.to].node)),0.5f);
 		int k = g.add(p.x,p.y,p.z,v.vehicle,v.node.waterNode(),v.node.speed());
 		if(k < 0){ report(g); return; }
@@ -413,7 +425,8 @@ static void validatePaths() {
 		if(v.edges.empty()){ ++isolated; warn("Isolated node. Connect it to a neighbour or remove it."); }
 		for(size_t i = 0; i < v.edges.size(); ++i){
 			auto &e = v.edges[i];
-			if(e.to < g.id(v.node.address()) && (!editor.modifiedOnly || gAreas[g.vertices[e.to].node.ownerAreaId].dirty)) continue;
+			if(e.to < g.id(v.node.address()) && g.vertices[e.to].edge(g.id(v.node.address())) >= 0 &&
+			   (!editor.modifiedOnly || gAreas[g.vertices[e.to].node.ownerAreaId].dirty)) continue;
 			if(e.nav >= 0 && !(g.navs[e.nav].data.laneFlags & 63)){ ++blocked; warn("Closed segment. Add at least one lane."); }
 			if(v.node.raw.floodFill != g.vertices[e.to].node.raw.floodFill){ ++groups; warn("Navigation groups differ. Reconnect this segment."); }
 			if(v.edge(e.to) != (int)i){ ++duplicate; if(!editor.hideDuplicates) warn("Duplicate connection. Check the original data."); }
@@ -693,6 +706,9 @@ static void inspector() {
 			         n->ownerAreaId,n->index,area.linkLengths[s],forward,back,j);
 			if(!isVehicleNode(n)) snprintf(label,sizeof(label),"To %d:%d    %d m##edge%d",
 			                               n->ownerAreaId,n->index,area.linkLengths[s],j);
+			if(n == selectedNode) snprintf(label,sizeof(label),"Self-link (imported)##edge%d",j);
+			else if(!isVehicleNode(n) && !findReciprocalLinkSlot(selectedAddress(),n->address(),nil,nil))
+				snprintf(label,sizeof(label),"To %d:%d    %d m    one-way##edge%d",n->ownerAreaId,n->index,area.linkLengths[s],j);
 			if(ImGui::Selectable(label,gSelectedLinkIndex == j)) gSelectedLinkIndex = j;
 		}
 		if(isVehicleNode(selectedNode)) segmentLanes();
