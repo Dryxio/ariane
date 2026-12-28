@@ -415,6 +415,16 @@ static void validatePaths() {
 	editor.findings.clear();
 	PathGraph g;
 	if(!g.read(gAreas)){ report(g); return; }
+	editor.repairSummary.clear();
+	auto fixes = shiftedPedLinks(g);
+	if(!fixes.empty()){
+		auto &f = fixes.front();
+		char msg[224];
+		snprintf(msg,sizeof(msg),"%d shifted pedestrian links. First correction: %d:%d points to %d:%d instead of %d:%d.",
+		         (int)fixes.size(),f.from.areaId,f.from.nodeId,f.before.areaId,f.before.nodeId,f.after.areaId,f.after.nodeId);
+		editor.repairSummary = msg;
+		editor.issue = f.from;
+	}
 	int isolated = 0, blocked = 0, groups = 0, duplicate = 0;
 	int checked = 0;
 	for(auto &v : g.vertices){
@@ -756,6 +766,10 @@ static void auditPanel() {
 	}
 	if(editor.auditPending && !ImGui::IsMouseDown(0)) validatePaths();
 	if(editor.auditPending) return;
+	if(!editor.repairSummary.empty()){
+		ImGui::TextWrapped("%s",editor.repairSummary.c_str());
+		if(ImGui::Button("Repair pedestrian links")){ repairPedLinks(); return; }
+	}
 	ImGui::TextWrapped("%s",editor.auditSummary.c_str());
 	if(editor.findings.empty()) return;
 	int n = (int)editor.findings.size();

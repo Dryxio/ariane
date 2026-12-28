@@ -1,6 +1,7 @@
 #include "euryopa.h"
 #include "modloader.h"
 #include <vector>
+#include <deque>
 #include <string>
 #include <algorithm>
 
@@ -35,8 +36,9 @@ struct InternalAddition {
 };
 
 static std::vector<ModFile> looseOverrides;   // effective loose basename overrides (after priority dedup)
-static std::vector<ModFile> pathRedirects;    // effective IDE/IPL/COL/IMG redirects
-static std::vector<ImageEntryOverride> imageEntryOverrides; // effective loose overrides for archive entries
+static int arianePriority = 50;
+static std::deque<ModFile> pathRedirects;    // effective IDE/IPL/COL/IMG redirects
+static std::deque<ImageEntryOverride> imageEntryOverrides; // effective loose overrides for archive entries
 static std::vector<InternalAddition> additionsInternal; // with priority for dedup
 static std::vector<ModloaderDatEntry> additions; // final deduplicated additions (public)
 // storage for strdup'd strings used by additions
@@ -111,9 +113,11 @@ NormalizeStockArchiveAlias(const char *logicalPath, char *out, size_t outSize)
 {
 	if(outSize == 0)
 		return;
-	out[0] = '\0';
-	if(logicalPath == nil)
+	// ExtractImageEntryOverrideKey normalizes in place.
+	if(logicalPath == nil){
+		out[0] = '\0';
 		return;
+	}
 
 	char normalized[256];
 	NormalizePath(logicalPath, normalized, sizeof(normalized));
@@ -735,6 +739,7 @@ void
 ModloaderInit(void)
 {
 	active = false;
+	arianePriority = 50;
 	looseOverrides.clear();
 	pathRedirects.clear();
 	imageEntryOverrides.clear();
@@ -757,6 +762,8 @@ ModloaderInit(void)
 	// Parse modloader.ini for priorities
 	std::vector<std::pair<std::string, int>> priorities;
 	ParseModloaderIni(modloaderIniPath, priorities);
+	for(auto &p : priorities)
+		if(p.first == "ariane"){ arianePriority = p.second; break; }
 
 	// Enumerate mod subdirectories
 	std::vector<std::string> modDirs;
@@ -918,6 +925,10 @@ ModloaderInit(void)
 		std::vector<ModFile> redirectCandidates;
 		for(size_t i = 0; i < allModFiles.size(); i++){
 			ModFile &mf = allModFiles[i];
+			if(strncmp(mf.logicalPath,"data/paths/nodes",16) == 0 && strcmp(mf.ext,"dat") == 0){
+				redirectCandidates.push_back(mf);
+				continue;
+			}
 			if(strcmp(mf.ext, "ide") == 0 || strcmp(mf.ext, "ipl") == 0 ||
 			   strcmp(mf.ext, "col") == 0 || strcmp(mf.ext, "img") == 0 ||
 			   strcmp(mf.ext, "dir") == 0){
@@ -1076,6 +1087,65 @@ ModloaderInit(void)
 	    (int)looseOverrides.size(), (int)pathRedirects.size(),
 	    (int)imageEntryOverrides.size(),
 	    (int)additions.size(), numMods);
+}
+
+// Use the same profile and tie break as the loaded map. Do not rescan
+// unrelated assets or invalidate pointers returned by the lookup APIs.
+const char *
+ModloaderNodeExportConflict(const char *logicalPath, const char *target)
+{
+	if(strlen(target) >= sizeof(ModFile::physicalPath)) return "Export path too long. Shorten the game folder path.";
+	char archive[256], entry[32];
+	auto conflict = [&](const char *name,int priority,const char *path) -> const char * {
+		int order = CompareModCandidates(name,priority,"Ariane",arianePriority);
+		if(order > 0) return name;
+		if(order == 0){
+			char a[512], b[512];
+			NormalizePath(path,a,sizeof(a));
+			NormalizePath(target,b,sizeof(b));
+			if(strcmp(a,b) != 0) return "Duplicate Ariane override. Check the archive folders.";
+		}
+		return nil;
+	};
+	if(ExtractImageEntryOverrideKey(logicalPath,archive,sizeof(archive),entry,sizeof(entry))){
+		for(auto &o : imageEntryOverrides)
+			if(!strcmp(o.archiveLogicalPath,archive) && !strcmp(o.entryFilename,entry))
+				return conflict(o.modName,o.priority,o.physicalPath);
+	}else{
+		for(auto &o : pathRedirects)
+			if(!strcmp(o.logicalPath,logicalPath))
+				return conflict(o.modName,o.priority,o.physicalPath);
+	}
+	return nil;
+}
+
+void
+ModloaderRegisterNodeExport(const char *logicalPath, const char *target)
+{
+	// Called only after the entire linked set has passed read-back.
+	active = true;
+	ImageEntryOverride img = {};
+	if(ExtractImageEntryOverrideKey(logicalPath,img.archiveLogicalPath,sizeof(img.archiveLogicalPath),
+	                               img.entryFilename,sizeof(img.entryFilename))){
+		strcpy(img.physicalPath,target);
+		strcpy(img.modName,"Ariane");
+		img.priority = arianePriority;
+		for(auto &o : imageEntryOverrides)
+			if(!strcmp(o.archiveLogicalPath,img.archiveLogicalPath) && !strcmp(o.entryFilename,img.entryFilename)){
+				o = img;
+				return;
+			}
+		imageEntryOverrides.push_back(img);
+	}else{
+		ModFile file = {};
+		strcpy(file.logicalPath,logicalPath);
+		strcpy(file.physicalPath,target);
+		strcpy(file.modName,"Ariane");
+		file.priority = arianePriority;
+		for(auto &o : pathRedirects)
+			if(!strcmp(o.logicalPath,logicalPath)){ o = file; return; }
+		pathRedirects.push_back(file);
+	}
 }
 
 bool

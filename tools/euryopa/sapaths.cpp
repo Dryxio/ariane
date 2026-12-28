@@ -20,6 +20,7 @@ bool ReadCdImageEntryByLogicalPath(const char *logicalPath, std::vector<uint8> &
 bool ReadCdImageEntryByLogicalPathMinSize(const char *logicalPath, size_t minSize,
                                           std::vector<uint8> &data,
                                           char *outSourcePath, size_t outSourcePathSize);
+void RefreshNodeEntrySource(const char *logicalPath, const char *target);
 bool GetCdImageEntryInfoByLogicalPath(const char *logicalPath, int *outEntryBytes,
                                       bool *outCompressed, bool *outLooseOverride,
                                       char *outSourcePath, size_t outSourcePathSize);
@@ -4682,6 +4683,9 @@ EnsureLoaded(void)
 	gLoadFailed = !gLoadSucceeded;
 	if(gLoadSucceeded){
 		rememberAreas();
+		PathGraph check;
+		if(check.read(gAreas) && !shiftedPedLinks(check).empty())
+			editor.auditOpen = editor.auditPending = editor.focusAudit = true;
 		log("SAPaths: loaded %d streamed path areas from %s%s\n",
 		    NUM_PATH_AREAS,
 		    gActiveLoadSourceDetail[0] ? gActiveLoadSourceDetail : activeLoadSourceLabel(gActiveLoadSource),

@@ -1,6 +1,6 @@
 struct AreaWrite {
 	int area;
-	std::string path;
+	std::string path, logical;
 	bool archive = false, existed = false;
 	std::vector<uint8> before, after;
 
@@ -49,6 +49,11 @@ SaveDirtyAreas(int *savedAreas)
 	}
 	PathGraph check;
 	if(!check.read(gAreas)) return report(check);
+	auto fixes = shiftedPedLinks(check);
+	if(!fixes.empty()){
+		editor.auditOpen = editor.auditPending = editor.focusAudit = true;
+		return saveError(fixes.front().from.areaId,"Shifted pedestrian links. Use Validate > Repair pedestrian links before saving.");
+	}
 
 	// An insertion can change addresses in several files. Resolve all spans
 	// and retain the previous bytes before writing any part of the edit.
@@ -65,6 +70,12 @@ SaveDirtyAreas(int *savedAreas)
 		if(gSaveDestination == SAVE_DESTINATION_MODLOADER){
 			if(!BuildModloaderLogicalExportPath(logical,target,sizeof(target)))
 				return saveError(i,"Cannot resolve Mod Loader destination.");
+			if(auto blocker = ModloaderNodeExportConflict(logical,target)){
+				std::string msg = std::string("Cannot export ")+logical+". Conflict: "+blocker+
+				                  ". Check duplicate files and give Ariane higher priority in modloader.ini before restarting.";
+				return saveError(i,msg.c_str());
+			}
+			w.logical = logical;
 			w.path = target;
 		}else if(gActiveLoadSource == ACTIVE_LOAD_SOURCE_LOOSE){
 			w.path = a.sourcePath;
@@ -108,6 +119,12 @@ SaveDirtyAreas(int *savedAreas)
 		                 "Save and rollback failed. Restore backups before running GTA.");
 	}
 	for(auto &w : plan){
+		if(!w.logical.empty()){
+			ModloaderRegisterNodeExport(w.logical.c_str(),w.path.c_str());
+			if(gActiveLoadSource != ACTIVE_LOAD_SOURCE_LOOSE)
+				RefreshNodeEntrySource(w.logical.c_str(),w.path.c_str());
+			snprintf(gAreas[w.area].sourcePath,sizeof(gAreas[w.area].sourcePath),"%s",w.path.c_str());
+		}
 		gAreas[w.area].dirty = false;
 		editor.published[w.area] = true;
 		editor.saved.bytes[w.area] = editor.current.bytes[w.area];

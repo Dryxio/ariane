@@ -5,6 +5,8 @@
 
 void ModloaderInit(void);
 bool ModloaderIsActive(void);
+const char *ModloaderNodeExportConflict(const char *logicalPath, const char *target);
+void ModloaderRegisterNodeExport(const char *logicalPath, const char *target);
 bool BuildModloaderLogicalExportPath(const char *logicalPath, char *dst, size_t size);
 
 // DFF/TXD override: returns physical disk path or nil
