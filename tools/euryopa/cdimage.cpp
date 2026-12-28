@@ -614,6 +614,15 @@ FindDirEntryByLogicalPath(const char *logicalPath, CdImage **outCdimg, DirEntry 
 	return false;
 }
 
+void
+RefreshNodeEntrySource(const char *logicalPath, const char *target)
+{
+	DirEntry *de;
+	if(!FindDirEntryByLogicalPath(logicalPath,nil,&de) || !de->file) return;
+	free(de->file->sourcePath);
+	de->file->sourcePath = strdup(target);
+}
+
 bool
 ReadCdImageEntryByLogicalPath(const char *logicalPath, std::vector<uint8> &data,
                               char *outSourcePath, size_t outSourcePathSize)

@@ -137,8 +137,45 @@ static void testSavePack(const std::vector<AreaData> &src) {
 }
 #endif
 
+static void testShiftedBorder() {
+	editor = EditorState{};
+	selectedNode = nullptr;
+	for(auto &a : gAreas){ a = AreaData{}; a.loaded = true; }
+	PathGraph g;
+	assert(g.read(gAreas));
+	for(int y : {100,200}) g.add(-250,y,0,false,false,1);
+	for(int y : {100,200}){
+		int a = g.add(-5,y,0,false,false,1);
+		int b = g.add(5,y,0,false,false,1);
+		assert(g.connect(a,b,0,0));
+	}
+	std::vector<AreaData> out;
+	assert(g.compile(gAreas,out));
+	std::copy(out.begin(),out.end(),gAreas);
+	auto &border = gAreas[36];
+	for(int i = 0; i < 2; ++i) border.nodeLinks[i].nodeId -= 2;
+	auto broken = bytes(border);
+	rememberAreas();
+	PathGraph check;
+	assert(check.read(gAreas));
+	assert(shiftedPedLinks(check).size() == 2);
+	border.compact = true;
+	assert(shiftedPedLinks(check).empty());
+	border.compact = false;
+	int saved = 0;
+	assert(!SaveDirtyAreas(&saved) && !saved && editor.auditOpen);
+	repairPedLinks();
+	assert(bytes(border) == bytes(out[36]) && border.dirty && !gAreas[35].dirty);
+	History(false);
+	assert(bytes(border) == broken && !border.dirty);
+	History(true);
+	assert(bytes(border) == bytes(out[36]));
+	puts("OK: stale pedestrian border, compact exclusion, repair, undo and redo");
+}
+
 int main(int argc,char **argv) {
 	testSession();
+	testShiftedBorder();
 	testCompact();
 	std::vector<AreaData> src(64), out;
 	for(int i = 0; i < 64; ++i){

@@ -46,6 +46,12 @@ static bool WriteCdImageEntryByLogicalPath(const char *path,uint8 *data,int size
 	archive[atoi(path)].assign(data,data+size);
 	return ++writes != failing;
 }
+static int maskedArea = -1, registered = 0;
+static const char *ModloaderNodeExportConflict(const char *logical,const char *) {
+	return atoi(logical) == maskedArea ? "PathsFix" : nullptr;
+}
+static void ModloaderRegisterNodeExport(const char *,const char *) { ++registered; }
+static void RefreshNodeEntrySource(const char *,const char *) {}
 #include "../sapathsave.inl"
 
 static void testSession() {
@@ -113,7 +119,12 @@ static void testSession() {
 	archive[36].resize(10);
 	assert(!SaveDirtyAreas(&n) && editor.offerExport && !gAreas[35].dirty);
 	gSaveDestination = SAVE_DESTINATION_MODLOADER;
-	assert(SaveDirtyAreas(&n) && n == 2 && !editor.offerExport);
+	maskedArea = 36;
+	assert(!SaveDirtyAreas(&n) && n == 0 && !registered && gAreas[36].dirty);
+	assert(editor.message.find("PathsFix") != std::string::npos);
+	assert(access((exportRoot+"/35.dat").c_str(),F_OK) != 0);
+	maskedArea = -1;
+	assert(SaveDirtyAreas(&n) && n == 2 && !editor.offerExport && registered == 2);
 	for(int i : {35,36}){
 		auto file = exportRoot+"/"+std::to_string(i)+".dat";
 		std::ifstream in(file,std::ios::binary);

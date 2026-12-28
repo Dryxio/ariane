@@ -21,7 +21,7 @@ static struct EditorState {
 	int cachedWaypoint = -1, waypointRefs = 0;
 	bool hideDuplicates = false;
 	bool auditOpen = false, auditPending = false, modifiedOnly = false;
-	std::string auditSummary;
+	std::string auditSummary, repairSummary;
 	bool dragging = false;
 	bool arrows = true;
 	int spacing = 25;
@@ -82,6 +82,7 @@ static void invalidatePreview() {
 	editor.route.clear();
 	editor.issue = none;
 	editor.findings.clear();
+	editor.repairSummary.clear();
 	editor.auditPending = editor.auditOpen;
 	editor.message.clear();
 	clearPreviewWalkers();
@@ -145,6 +146,8 @@ static bool report(PathGraph &g) {
 	editor.issue = g.problem >= 0 && g.problem < g.start[64] ? g.vertices[g.problem].node.address() : none;
 	return false;
 }
+
+#include "sapathrepair.inl"
 
 static bool commit(PathGraph &g, int select, bool drag = false, bool keepExtra = false) {
 	std::vector<AreaData> result;
